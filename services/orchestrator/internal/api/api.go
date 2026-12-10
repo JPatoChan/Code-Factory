@@ -1,0 +1,289 @@
+// Package api implements the orchestrator HTTP API.
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/pakoanalytics/codefactory/orchestrator/internal/domain"
+	"github.com/pakoanalytics/codefactory/orchestrator/internal/platform"
+	"github.com/pakoanalytics/codefactory/orchestrator/internal/repository"
+	"github.com/pakoanalytics/codefactory/orchestrator/internal/service"
+)
+
+// Response envelope: successes use {"data": ...}, failures use {"error": {...}}.
+type envelope struct {
+	Data  any        `json:"data,omitempty"`
+	Error *errorBody `json:"error,omitempty"`
+}
+
+type errorBody struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+func writeJSON(w http.ResponseWriter, status int, v envelope) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, envelope{Error: &errorBody{Code: code, Message: msg}})
+}
+
+type Server struct {
+	log      *slog.Logger
+	required []platform.Checker // gate readiness
+	optional []platform.Checker // reported only
+	timeout  time.Duration
+	store    repository.Store
+	repos    *service.RepositoriesService
+}
+
+func New(log *slog.Logger, required, optional []platform.Checker, timeout time.Duration, store repository.Store) http.Handler {
+	s := &Server{
+		log:      log,
+		required: required,
+		optional: optional,
+		timeout:  timeout,
+		store:    store,
+		repos:    service.NewRepositoriesService(log, store),
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", s.health)
+	mux.HandleFunc("GET /readyz", s.ready)
+	mux.HandleFunc("GET /api/v1/status", s.status)
+	
+	// Repository endpoints
+	mux.HandleFunc("POST /api/v1/repositories", s.registerRepository)
+	mux.HandleFunc("GET /api/v1/repositories", s.listRepositories)
+	mux.HandleFunc("GET /api/v1/repositories/{id}", s.getRepository)
+	mux.HandleFunc("PUT /api/v1/repositories/{id}", s.updateRepository)
+	mux.HandleFunc("DELETE /api/v1/repositories/{id}", s.deleteRepository)
+	
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		writeError(w, http.StatusNotFound, "not_found", "resource not found")
+	})
+	return s.middleware(mux)
+}
+
+type depStatus struct {
+	Name   string `json:"name"`
+	Status string `json:"status"` // "up" or "down"
+	Error  string `json:"error,omitempty"`
+}
+
+func (s *Server) probe(ctx context.Context, checks []platform.Checker) ([]depStatus, bool) {
+	out := make([]depStatus, len(checks))
+	var wg sync.WaitGroup
+	for i, c := range checks {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cctx, cancel := context.WithTimeout(ctx, s.timeout)
+			defer cancel()
+			out[i] = depStatus{Name: c.Name(), Status: "up"}
+			if err := c.Check(cctx); err != nil {
+				// Detail is logged, not returned, to avoid leaking infrastructure info.
+				s.log.Warn("dependency check failed", "dependency", c.Name(), "error", err)
+				out[i].Status, out[i].Error = "down", "unreachable"
+			}
+		}()
+	}
+	wg.Wait()
+	ok := true
+	for _, d := range out {
+		ok = ok && d.Status == "up"
+	}
+	return out, ok
+}
+
+func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, envelope{Data: map[string]string{"status": "ok", "service": "orchestrator"}})
+}
+
+func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
+	deps, ok := s.probe(r.Context(), s.required)
+	if !ok {
+		writeJSON(w, http.StatusServiceUnavailable, envelope{
+			Data:  map[string]any{"status": "not_ready", "dependencies": deps},
+			Error: &errorBody{Code: "not_ready", Message: "one or more dependencies are unavailable"},
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, envelope{Data: map[string]any{"status": "ready", "dependencies": deps}})
+}
+
+func (s *Server) status(w http.ResponseWriter, r *http.Request) {
+	all := append(append([]platform.Checker{}, s.required...), s.optional...)
+	deps, ok := s.probe(r.Context(), all)
+	overall := "operational"
+	if !ok {
+		overall = "degraded"
+	}
+	writeJSON(w, http.StatusOK, envelope{Data: map[string]any{
+		"status":       overall,
+		"service":      "orchestrator",
+		"checked_at":   time.Now().UTC().Format(time.RFC3339),
+		"dependencies": deps,
+	}})
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	code int
+}
+
+func (r *statusRecorder) WriteHeader(c int) { r.code = c; r.ResponseWriter.WriteHeader(c) }
+
+func (s *Server) middleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, code: http.StatusOK}
+		defer func() {
+			if p := recover(); p != nil {
+				s.log.Error("panic recovered", "panic", p, "path", r.URL.Path)
+				writeError(rec, http.StatusInternalServerError, "internal_error", "internal server error")
+			}
+			s.log.Info("request", "method", r.Method, "path", r.URL.Path,
+				"status", rec.code, "duration_ms", time.Since(start).Milliseconds())
+		}()
+		next.ServeHTTP(rec, r)
+	})
+}
+
+// Repository handlers
+type repositoryRequest struct {
+	URL           string  `json:"url"`
+	Authorized    bool    `json:"authorized"`
+	AuthToken     *string `json:"auth_token,omitempty"`
+	DefaultBranch *string `json:"default_branch,omitempty"`
+}
+
+type repositoryResponse struct {
+	ID         int64  `json:"id"`
+	URL        string `json:"url"`
+	Owner      string `json:"owner"`
+	Name       string `json:"name"`
+	Authorized bool   `json:"authorized"`
+	Status     string `json:"status"`
+	CreatedAt  string `json:"created_at"`
+	UpdatedAt  string `json:"updated_at"`
+}
+
+func toRepositoryResponse(r *domain.Repository) repositoryResponse {
+	return repositoryResponse{
+		ID:         r.ID,
+		URL:        r.URL,
+		Owner:      r.Owner,
+		Name:       r.Name,
+		Authorized: r.Authorized,
+		Status:     r.Status,
+		CreatedAt:  r.CreatedAt.Format(time.RFC3339),
+		UpdatedAt:  r.UpdatedAt.Format(time.RFC3339),
+	}
+}
+
+func (s *Server) registerRepository(w http.ResponseWriter, r *http.Request) {
+	var req repositoryRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "failed to parse request")
+		return
+	}
+
+	repo, err := s.repos.Register(r.Context(), service.RegisterInput{
+		URL:           req.URL,
+		Authorized:    req.Authorized,
+		AuthToken:     req.AuthToken,
+		DefaultBranch: req.DefaultBranch,
+	})
+
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "registration_failed", err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, envelope{Data: toRepositoryResponse(repo)})
+}
+
+func (s *Server) listRepositories(w http.ResponseWriter, r *http.Request) {
+	repos, err := s.repos.ListRepositories(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "list_failed", "failed to list repositories")
+		return
+	}
+
+	var responses []repositoryResponse
+	for _, repo := range repos {
+		responses = append(responses, toRepositoryResponse(repo))
+	}
+
+	writeJSON(w, http.StatusOK, envelope{Data: responses})
+}
+
+func (s *Server) getRepository(w http.ResponseWriter, r *http.Request) {
+	idStr := r.PathValue("id")
+	id, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "invalid repository ID")
+		return
+	}
+
+	repo, err := s.repos.GetRepository(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "repository not found")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, envelope{Data: toRepositoryResponse(repo)})
+}
+
+type updateRepositoryRequest struct {
+	DefaultBranch *string `json:"default_branch,omitempty"`
+	Status        *string `json:"status,omitempty"`
+}
+
+func (s *Server) updateRepository(w http.ResponseWriter, r *http.Request) {
+	idStr := r.PathValue("id")
+	id, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "invalid repository ID")
+		return
+	}
+
+	var req updateRepositoryRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "failed to parse request")
+		return
+	}
+
+	if err := s.repos.UpdateConfiguration(r.Context(), id, req.DefaultBranch, req.Status); err != nil {
+		writeError(w, http.StatusInternalServerError, "update_failed", "failed to update repository")
+		return
+	}
+
+	repo, _ := s.repos.GetRepository(r.Context(), id)
+	writeJSON(w, http.StatusOK, envelope{Data: toRepositoryResponse(repo)})
+}
+
+func (s *Server) deleteRepository(w http.ResponseWriter, r *http.Request) {
+	idStr := r.PathValue("id")
+	id, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "invalid repository ID")
+		return
+	}
+
+	if err := s.repos.Remove(r.Context(), id); err != nil {
+		writeError(w, http.StatusInternalServerError, "delete_failed", "failed to delete repository")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, envelope{Data: map[string]string{"status": "deleted"}})
+}
