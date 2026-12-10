@@ -26,7 +26,7 @@ RUN curl -L https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/gitle
 RUN adduser -D -u 10001 app
 
 # Copy test repository (for integration testing)
-COPY security/scanners/test-repo /test-repo
+# COPY security/scanners/test-repo /test-repo
 
 USER app
 COPY --from=build /out/orchestrator /usr/local/bin/orchestrator

@@ -61,24 +61,25 @@ func New(log *slog.Logger, required, optional []platform.Checker, timeout time.D
 	mux.HandleFunc("GET /healthz", s.health)
 	mux.HandleFunc("GET /readyz", s.ready)
 	mux.HandleFunc("GET /api/v1/status", s.status)
-	
+	mux.HandleFunc("GET /api/v1/dashboard/metrics", s.dashboardMetrics)
+
 	// Repository endpoints
 	mux.HandleFunc("POST /api/v1/repositories", s.registerRepository)
 	mux.HandleFunc("GET /api/v1/repositories", s.listRepositories)
 	mux.HandleFunc("GET /api/v1/repositories/{id}", s.getRepository)
 	mux.HandleFunc("PUT /api/v1/repositories/{id}", s.updateRepository)
 	mux.HandleFunc("DELETE /api/v1/repositories/{id}", s.deleteRepository)
-	
+
 	// Scan endpoints
 	mux.HandleFunc("POST /api/v1/repositories/{id}/scans", s.initiateScan)
 	mux.HandleFunc("GET /api/v1/repositories/{id}/scans", s.listScans)
 	mux.HandleFunc("GET /api/v1/scans/{id}", s.getScan)
 	mux.HandleFunc("POST /api/v1/scans/{id}/execute", s.executeScan)
 	mux.HandleFunc("GET /api/v1/scans/{id}/findings", s.getScanFindings)
-	
+
 	// Finding endpoints
 	mux.HandleFunc("GET /api/v1/repositories/{id}/findings", s.getRepositoryFindings)
-	
+
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "resource not found")
 	})
@@ -144,6 +145,48 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		"service":      "orchestrator",
 		"checked_at":   time.Now().UTC().Format(time.RFC3339),
 		"dependencies": deps,
+	}})
+}
+
+func (s *Server) dashboardMetrics(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	// Get counts from database
+	repos, err := s.store.ListRepositories(ctx, nil)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+
+	var criticalCount, highCount, mediumCount, lowCount int
+	for _, repo := range repos {
+		findings, err := s.store.ListFindings(ctx, repo.ID)
+		if err != nil {
+			continue
+		}
+		for _, f := range findings {
+			switch f.Severity {
+			case "critical":
+				criticalCount++
+			case "high":
+				highCount++
+			case "medium":
+				mediumCount++
+			case "low":
+				lowCount++
+			}
+		}
+	}
+
+	writeJSON(w, http.StatusOK, envelope{Data: map[string]any{
+		"repositories":          len(repos),
+		"total_findings":        criticalCount + highCount + mediumCount + lowCount,
+		"findings_critical":     criticalCount,
+		"findings_high":         highCount,
+		"findings_medium":       mediumCount,
+		"findings_low":          lowCount,
+		"demo_data_indicator":   "true",
+		"demo_data_description": "[DEMO] Database populated with synthetic security data for demonstration purposes",
 	}})
 }
 
@@ -302,41 +345,41 @@ func (s *Server) deleteRepository(w http.ResponseWriter, r *http.Request) {
 
 // Scan request types
 type initiateScanRequest struct {
-	ScanType     string   `json:"scan_type"`     // full, incremental, targeted
-	TriggeredBy  string   `json:"triggered_by"`  // manual, scheduled, webhook
-	Scanners     []string `json:"scanners,omitempty"`
+	ScanType    string   `json:"scan_type"`    // full, incremental, targeted
+	TriggeredBy string   `json:"triggered_by"` // manual, scheduled, webhook
+	Scanners    []string `json:"scanners,omitempty"`
 }
 
 type scanResponse struct {
-	ID           int64   `json:"id"`
-	RepositoryID int64   `json:"repository_id"`
-	ScanType     string  `json:"scan_type"`
-	TriggeredBy  string  `json:"triggered_by"`
-	Status       string  `json:"status"`
-	FindingsCount int    `json:"findings_count"`
-	StartedAt    *time.Time `json:"started_at,omitempty"`
-	CompletedAt  *time.Time `json:"completed_at,omitempty"`
-	ErrorMessage *string `json:"error_message,omitempty"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	ID            int64      `json:"id"`
+	RepositoryID  int64      `json:"repository_id"`
+	ScanType      string     `json:"scan_type"`
+	TriggeredBy   string     `json:"triggered_by"`
+	Status        string     `json:"status"`
+	FindingsCount int        `json:"findings_count"`
+	StartedAt     *time.Time `json:"started_at,omitempty"`
+	CompletedAt   *time.Time `json:"completed_at,omitempty"`
+	ErrorMessage  *string    `json:"error_message,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
 }
 
 type findingResponse struct {
-	ID                int64   `json:"id"`
-	ScanExecutionID   int64   `json:"scan_execution_id"`
-	RepositoryID      int64   `json:"repository_id"`
-	ExternalID        string  `json:"external_id"`
-	Scanner           string  `json:"scanner"`
-	Severity          string  `json:"severity"`
-	Category          string  `json:"category"`
-	RuleID            *string `json:"rule_id,omitempty"`
-	RuleName          string  `json:"rule_name"`
-	FilePath          string  `json:"file_path"`
-	StartLine         *int    `json:"start_line,omitempty"`
-	EndLine           *int    `json:"end_line,omitempty"`
-	Description       *string `json:"description,omitempty"`
-	RemediationAdvice *string `json:"remediation_advice,omitempty"`
-	Status            string  `json:"status"`
+	ID                int64     `json:"id"`
+	ScanExecutionID   int64     `json:"scan_execution_id"`
+	RepositoryID      int64     `json:"repository_id"`
+	ExternalID        string    `json:"external_id"`
+	Scanner           string    `json:"scanner"`
+	Severity          string    `json:"severity"`
+	Category          string    `json:"category"`
+	RuleID            *string   `json:"rule_id,omitempty"`
+	RuleName          string    `json:"rule_name"`
+	FilePath          string    `json:"file_path"`
+	StartLine         *int      `json:"start_line,omitempty"`
+	EndLine           *int      `json:"end_line,omitempty"`
+	Description       *string   `json:"description,omitempty"`
+	RemediationAdvice *string   `json:"remediation_advice,omitempty"`
+	Status            string    `json:"status"`
 	CreatedAt         time.Time `json:"created_at"`
 	UpdatedAt         time.Time `json:"updated_at"`
 }

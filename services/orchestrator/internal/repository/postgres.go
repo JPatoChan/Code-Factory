@@ -30,11 +30,11 @@ func (ps *PostgresStore) RegisterRepository(ctx context.Context, r *domain.Repos
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		RETURNING id
 	`, r.URL, r.Owner, r.Name, r.Authorized, r.AuthorizationToken, r.DefaultBranch, r.IsPublic, r.Status).Scan(&id)
-	
+
 	if err != nil {
 		return 0, fmt.Errorf("failed to register repository: %w", err)
 	}
-	
+
 	return id, nil
 }
 
@@ -42,19 +42,19 @@ func (ps *PostgresStore) RegisterRepository(ctx context.Context, r *domain.Repos
 func (ps *PostgresStore) GetRepository(ctx context.Context, id int64) (*domain.Repository, error) {
 	r := &domain.Repository{}
 	err := ps.db.QueryRow(ctx, `
-		SELECT id, created_at, updated_at, url, owner, name, authorized, authorization_token_encrypted, default_branch, is_public, last_accessed_at, status, status_message
+		SELECT id, created_at, updated_at, url, owner, name, authorized, COALESCE(authorization_token_encrypted, ''), COALESCE(default_branch, ''), is_public, last_accessed_at, status, status_message
 		FROM repositories WHERE id = $1
 	`, id).Scan(
 		&r.ID, &r.CreatedAt, &r.UpdatedAt, &r.URL, &r.Owner, &r.Name, &r.Authorized, &r.AuthorizationToken, &r.DefaultBranch, &r.IsPublic, &r.LastAccessedAt, &r.Status, &r.StatusMessage,
 	)
-	
+
 	if err == pgx.ErrNoRows {
 		return nil, errors.New("repository not found")
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to get repository: %w", err)
 	}
-	
+
 	return r, nil
 }
 
@@ -62,46 +62,46 @@ func (ps *PostgresStore) GetRepository(ctx context.Context, id int64) (*domain.R
 func (ps *PostgresStore) GetRepositoryByURL(ctx context.Context, url string) (*domain.Repository, error) {
 	r := &domain.Repository{}
 	err := ps.db.QueryRow(ctx, `
-		SELECT id, created_at, updated_at, url, owner, name, authorized, authorization_token_encrypted, default_branch, is_public, last_accessed_at, status, status_message
+		SELECT id, created_at, updated_at, url, owner, name, authorized, COALESCE(authorization_token_encrypted, ''), COALESCE(default_branch, ''), is_public, last_accessed_at, status, status_message
 		FROM repositories WHERE url = $1
 	`, url).Scan(
 		&r.ID, &r.CreatedAt, &r.UpdatedAt, &r.URL, &r.Owner, &r.Name, &r.Authorized, &r.AuthorizationToken, &r.DefaultBranch, &r.IsPublic, &r.LastAccessedAt, &r.Status, &r.StatusMessage,
 	)
-	
+
 	if err == pgx.ErrNoRows {
 		return nil, errors.New("repository not found")
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to get repository by URL: %w", err)
 	}
-	
+
 	return r, nil
 }
 
 // ListRepositories retrieves repositories with optional filters.
 func (ps *PostgresStore) ListRepositories(ctx context.Context, filters map[string]interface{}) ([]*domain.Repository, error) {
-	query := `SELECT id, created_at, updated_at, url, owner, name, authorized, authorization_token_encrypted, default_branch, is_public, last_accessed_at, status, status_message FROM repositories WHERE 1=1`
+	query := `SELECT id, created_at, updated_at, url, owner, name, authorized, COALESCE(authorization_token_encrypted, ''), COALESCE(default_branch, ''), is_public, last_accessed_at, status, status_message FROM repositories WHERE 1=1`
 	var args []interface{}
 	argNum := 1
-	
+
 	if status, ok := filters["status"].(string); ok {
 		query += fmt.Sprintf(" AND status = $%d", argNum)
 		args = append(args, status)
 		argNum++
 	}
-	
+
 	if authorized, ok := filters["authorized"].(bool); ok {
 		query += fmt.Sprintf(" AND authorized = $%d", argNum)
 		args = append(args, authorized)
 		argNum++
 	}
-	
+
 	rows, err := ps.db.Query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list repositories: %w", err)
 	}
 	defer rows.Close()
-	
+
 	var repos []*domain.Repository
 	for rows.Next() {
 		r := &domain.Repository{}
@@ -112,7 +112,7 @@ func (ps *PostgresStore) ListRepositories(ctx context.Context, filters map[strin
 		}
 		repos = append(repos, r)
 	}
-	
+
 	return repos, rows.Err()
 }
 
@@ -123,7 +123,7 @@ func (ps *PostgresStore) UpdateRepository(ctx context.Context, r *domain.Reposit
 		SET updated_at = NOW(), authorized = $1, default_branch = $2, status = $3, status_message = $4, last_accessed_at = $5
 		WHERE id = $6
 	`, r.Authorized, r.DefaultBranch, r.Status, r.StatusMessage, time.Now(), r.ID)
-	
+
 	return err
 }
 
@@ -141,7 +141,7 @@ func (ps *PostgresStore) CreateScanExecution(ctx context.Context, se *domain.Sca
 		VALUES ($1, $2, $3, $4)
 		RETURNING id
 	`, se.RepositoryID, se.ScanType, se.TriggeredBy, se.Status).Scan(&id)
-	
+
 	return id, err
 }
 
@@ -154,11 +154,11 @@ func (ps *PostgresStore) GetScanExecution(ctx context.Context, id int64) (*domai
 	`, id).Scan(
 		&se.ID, &se.CreatedAt, &se.UpdatedAt, &se.RepositoryID, &se.ScanType, &se.TriggeredBy, &se.StartedAt, &se.CompletedAt, &se.Status, &se.FindingsCount, &se.ErrorMessage,
 	)
-	
+
 	if err == pgx.ErrNoRows {
 		return nil, errors.New("scan execution not found")
 	}
-	
+
 	return se, err
 }
 
@@ -168,12 +168,12 @@ func (ps *PostgresStore) ListScanExecutions(ctx context.Context, repositoryID in
 		SELECT id, created_at, updated_at, repository_id, scan_type, triggered_by, started_at, completed_at, status, findings_count, error_message
 		FROM scan_executions WHERE repository_id = $1 ORDER BY created_at DESC
 	`, repositoryID)
-	
+
 	if err != nil {
 		return nil, fmt.Errorf("failed to list scan executions: %w", err)
 	}
 	defer rows.Close()
-	
+
 	var executions []*domain.ScanExecution
 	for rows.Next() {
 		se := &domain.ScanExecution{}
@@ -184,7 +184,7 @@ func (ps *PostgresStore) ListScanExecutions(ctx context.Context, repositoryID in
 		}
 		executions = append(executions, se)
 	}
-	
+
 	return executions, rows.Err()
 }
 
@@ -195,7 +195,7 @@ func (ps *PostgresStore) UpdateScanExecutionStatus(ctx context.Context, id int64
 		SET status = $1, error_message = $2, completed_at = NOW(), updated_at = NOW()
 		WHERE id = $3
 	`, status, errorMsg, id)
-	
+
 	return err
 }
 
@@ -207,7 +207,7 @@ func (ps *PostgresStore) StoreFinding(ctx context.Context, f *domain.Finding) (i
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
 		RETURNING id
 	`, f.ScanExecutionID, f.RepositoryID, f.ExternalID, f.Scanner, f.Severity, f.Category, f.RuleID, f.RuleName, f.FilePath, f.StartLine, f.EndLine, f.Description, f.RemediationAdvice, f.Status).Scan(&id)
-	
+
 	return id, err
 }
 
@@ -220,11 +220,11 @@ func (ps *PostgresStore) GetFinding(ctx context.Context, id int64) (*domain.Find
 	`, id).Scan(
 		&f.ID, &f.CreatedAt, &f.UpdatedAt, &f.ScanExecutionID, &f.RepositoryID, &f.ExternalID, &f.Scanner, &f.Severity, &f.Category, &f.RuleID, &f.RuleName, &f.FilePath, &f.StartLine, &f.EndLine, &f.Description, &f.RemediationAdvice, &f.Status, &f.StatusChangedAt,
 	)
-	
+
 	if err == pgx.ErrNoRows {
 		return nil, errors.New("finding not found")
 	}
-	
+
 	return f, err
 }
 
@@ -234,12 +234,12 @@ func (ps *PostgresStore) ListFindings(ctx context.Context, repositoryID int64) (
 		SELECT id, created_at, updated_at, scan_execution_id, repository_id, external_id, scanner, severity, category, rule_id, rule_name, file_path, start_line, end_line, description, remediation_advice, status, status_changed_at
 		FROM findings WHERE repository_id = $1 ORDER BY created_at DESC
 	`, repositoryID)
-	
+
 	if err != nil {
 		return nil, fmt.Errorf("failed to list findings: %w", err)
 	}
 	defer rows.Close()
-	
+
 	var findings []*domain.Finding
 	for rows.Next() {
 		f := &domain.Finding{}
@@ -250,7 +250,7 @@ func (ps *PostgresStore) ListFindings(ctx context.Context, repositoryID int64) (
 		}
 		findings = append(findings, f)
 	}
-	
+
 	return findings, rows.Err()
 }
 
@@ -260,12 +260,12 @@ func (ps *PostgresStore) FindingsByStatus(ctx context.Context, repositoryID int6
 		SELECT id, created_at, updated_at, scan_execution_id, repository_id, external_id, scanner, severity, category, rule_id, rule_name, file_path, start_line, end_line, description, remediation_advice, status, status_changed_at
 		FROM findings WHERE repository_id = $1 AND status = $2 ORDER BY severity DESC, created_at DESC
 	`, repositoryID, status)
-	
+
 	if err != nil {
 		return nil, fmt.Errorf("failed to list findings by status: %w", err)
 	}
 	defer rows.Close()
-	
+
 	var findings []*domain.Finding
 	for rows.Next() {
 		f := &domain.Finding{}
@@ -276,7 +276,7 @@ func (ps *PostgresStore) FindingsByStatus(ctx context.Context, repositoryID int6
 		}
 		findings = append(findings, f)
 	}
-	
+
 	return findings, rows.Err()
 }
 
@@ -285,7 +285,7 @@ func (ps *PostgresStore) UpdateFindingStatus(ctx context.Context, id int64, stat
 	_, err := ps.db.Exec(ctx, `
 		UPDATE findings SET status = $1, status_changed_at = NOW(), updated_at = NOW() WHERE id = $2
 	`, status, id)
-	
+
 	return err
 }
 
@@ -297,7 +297,7 @@ func (ps *PostgresStore) CreateRemediationJob(ctx context.Context, rj *domain.Re
 		VALUES ($1, $2, $3)
 		RETURNING id
 	`, rj.RepositoryID, rj.FindingID, rj.Status).Scan(&id)
-	
+
 	return id, err
 }
 
@@ -310,11 +310,11 @@ func (ps *PostgresStore) GetRemediationJob(ctx context.Context, id int64) (*doma
 	`, id).Scan(
 		&rj.ID, &rj.CreatedAt, &rj.UpdatedAt, &rj.RepositoryID, &rj.FindingID, &rj.Status, &rj.StatusMessage, &rj.StartedAt, &rj.CompletedAt, &rj.GeneratedPatch, &rj.PatchValidationStatus,
 	)
-	
+
 	if err == pgx.ErrNoRows {
 		return nil, errors.New("remediation job not found")
 	}
-	
+
 	return rj, err
 }
 
@@ -324,12 +324,12 @@ func (ps *PostgresStore) ListRemediationJobs(ctx context.Context, repositoryID i
 		SELECT id, created_at, updated_at, repository_id, finding_id, status, status_message, started_at, completed_at, generated_patch, patch_validation_status
 		FROM remediation_jobs WHERE repository_id = $1 ORDER BY created_at DESC
 	`, repositoryID)
-	
+
 	if err != nil {
 		return nil, fmt.Errorf("failed to list remediation jobs: %w", err)
 	}
 	defer rows.Close()
-	
+
 	var jobs []*domain.RemediationJob
 	for rows.Next() {
 		rj := &domain.RemediationJob{}
@@ -340,7 +340,7 @@ func (ps *PostgresStore) ListRemediationJobs(ctx context.Context, repositoryID i
 		}
 		jobs = append(jobs, rj)
 	}
-	
+
 	return jobs, rows.Err()
 }
 
@@ -349,7 +349,7 @@ func (ps *PostgresStore) UpdateRemediationJobStatus(ctx context.Context, id int6
 	_, err := ps.db.Exec(ctx, `
 		UPDATE remediation_jobs SET status = $1, status_message = $2, updated_at = NOW() WHERE id = $3
 	`, status, msg, id)
-	
+
 	return err
 }
 
@@ -358,7 +358,7 @@ func (ps *PostgresStore) UpdateRemediationJobPatch(ctx context.Context, id int64
 	_, err := ps.db.Exec(ctx, `
 		UPDATE remediation_jobs SET generated_patch = $1, patch_validation_status = 'pending', updated_at = NOW() WHERE id = $2
 	`, patch, id)
-	
+
 	return err
 }
 
@@ -370,7 +370,7 @@ func (ps *PostgresStore) CreateValidationExecution(ctx context.Context, ve *doma
 		VALUES ($1, $2)
 		RETURNING id
 	`, ve.RemediationJobID, ve.Status).Scan(&id)
-	
+
 	return id, err
 }
 
@@ -383,11 +383,11 @@ func (ps *PostgresStore) GetValidationExecution(ctx context.Context, id int64) (
 	`, id).Scan(
 		&ve.ID, &ve.CreatedAt, &ve.UpdatedAt, &ve.RemediationJobID, &ve.Status, &ve.StartedAt, &ve.CompletedAt, &ve.AppliedSuccessfully, &ve.BuildSucceeded, &ve.TestsPassed, &ve.FindingsBeforeCount, &ve.FindingsAfterCount, &ve.FindingsResolvedCount, &ve.ExecutionLog, &ve.ErrorMessage,
 	)
-	
+
 	if err == pgx.ErrNoRows {
 		return nil, errors.New("validation execution not found")
 	}
-	
+
 	return ve, err
 }
 
@@ -398,7 +398,7 @@ func (ps *PostgresStore) UpdateValidationExecution(ctx context.Context, ve *doma
 		SET status = $1, started_at = $2, completed_at = $3, applied_successfully = $4, build_succeeded = $5, tests_passed = $6, findings_before_count = $7, findings_after_count = $8, findings_resolved_count = $9, execution_log = $10, error_message = $11, updated_at = NOW()
 		WHERE id = $12
 	`, ve.Status, ve.StartedAt, ve.CompletedAt, ve.AppliedSuccessfully, ve.BuildSucceeded, ve.TestsPassed, ve.FindingsBeforeCount, ve.FindingsAfterCount, ve.FindingsResolvedCount, ve.ExecutionLog, ve.ErrorMessage, ve.ID)
-	
+
 	return err
 }
 
@@ -410,7 +410,7 @@ func (ps *PostgresStore) CreatePullRequest(ctx context.Context, pr *domain.PullR
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 		RETURNING id
 	`, pr.RepositoryID, pr.RemediationJobID, pr.ValidationExecutionID, pr.Provider, pr.ExternalID, pr.BranchName, pr.Title, pr.Description, pr.Status).Scan(&id)
-	
+
 	return id, err
 }
 
@@ -423,11 +423,11 @@ func (ps *PostgresStore) GetPullRequest(ctx context.Context, id int64) (*domain.
 	`, id).Scan(
 		&pr.ID, &pr.CreatedAt, &pr.UpdatedAt, &pr.RepositoryID, &pr.RemediationJobID, &pr.ValidationExecutionID, &pr.Provider, &pr.ExternalID, &pr.BranchName, &pr.Title, &pr.Description, &pr.Status, &pr.MergedAt,
 	)
-	
+
 	if err == pgx.ErrNoRows {
 		return nil, errors.New("pull request not found")
 	}
-	
+
 	return pr, err
 }
 
@@ -440,11 +440,11 @@ func (ps *PostgresStore) GetPullRequestByExternalID(ctx context.Context, externa
 	`, externalID).Scan(
 		&pr.ID, &pr.CreatedAt, &pr.UpdatedAt, &pr.RepositoryID, &pr.RemediationJobID, &pr.ValidationExecutionID, &pr.Provider, &pr.ExternalID, &pr.BranchName, &pr.Title, &pr.Description, &pr.Status, &pr.MergedAt,
 	)
-	
+
 	if err == pgx.ErrNoRows {
 		return nil, errors.New("pull request not found")
 	}
-	
+
 	return pr, err
 }
 
@@ -454,12 +454,12 @@ func (ps *PostgresStore) ListPullRequests(ctx context.Context, repositoryID int6
 		SELECT id, created_at, updated_at, repository_id, remediation_job_id, validation_execution_id, provider, external_id, branch_name, title, description, status, merged_at
 		FROM pull_requests WHERE repository_id = $1 ORDER BY created_at DESC
 	`, repositoryID)
-	
+
 	if err != nil {
 		return nil, fmt.Errorf("failed to list pull requests: %w", err)
 	}
 	defer rows.Close()
-	
+
 	var prs []*domain.PullRequest
 	for rows.Next() {
 		pr := &domain.PullRequest{}
@@ -470,7 +470,7 @@ func (ps *PostgresStore) ListPullRequests(ctx context.Context, repositoryID int6
 		}
 		prs = append(prs, pr)
 	}
-	
+
 	return prs, rows.Err()
 }
 
@@ -479,21 +479,21 @@ func (ps *PostgresStore) UpdatePullRequestStatus(ctx context.Context, id int64, 
 	_, err := ps.db.Exec(ctx, `
 		UPDATE pull_requests SET status = $1, updated_at = NOW() WHERE id = $2
 	`, status, id)
-	
+
 	return err
 }
 
 // LogAuditEvent creates an audit event record.
 func (ps *PostgresStore) LogAuditEvent(ctx context.Context, ae *domain.AuditEvent) (int64, error) {
 	details, _ := json.Marshal(ae.Details)
-	
+
 	var id int64
 	err := ps.db.QueryRow(ctx, `
 		INSERT INTO audit_events (event_type, severity, actor, repository_id, scan_execution_id, finding_id, remediation_job_id, pull_request_id, details, outcome, error_message)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 		RETURNING id
 	`, ae.EventType, ae.Severity, ae.Actor, ae.RepositoryID, ae.ScanExecutionID, ae.FindingID, ae.RemediationJobID, ae.PullRequestID, details, ae.Outcome, ae.ErrorMessage).Scan(&id)
-	
+
 	return id, err
 }
 
@@ -502,51 +502,51 @@ func (ps *PostgresStore) ListAuditEvents(ctx context.Context, filters map[string
 	query := `SELECT id, created_at, event_type, severity, actor, repository_id, scan_execution_id, finding_id, remediation_job_id, pull_request_id, details, outcome, error_message FROM audit_events WHERE 1=1`
 	var args []interface{}
 	argNum := 1
-	
+
 	if eventType, ok := filters["event_type"].(string); ok {
 		query += fmt.Sprintf(" AND event_type = $%d", argNum)
 		args = append(args, eventType)
 		argNum++
 	}
-	
+
 	if severity, ok := filters["severity"].(string); ok {
 		query += fmt.Sprintf(" AND severity = $%d", argNum)
 		args = append(args, severity)
 		argNum++
 	}
-	
+
 	if repoID, ok := filters["repository_id"].(int64); ok {
 		query += fmt.Sprintf(" AND repository_id = $%d", argNum)
 		args = append(args, repoID)
 		argNum++
 	}
-	
+
 	query += " ORDER BY created_at DESC LIMIT 1000"
-	
+
 	rows, err := ps.db.Query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list audit events: %w", err)
 	}
 	defer rows.Close()
-	
+
 	var events []*domain.AuditEvent
 	for rows.Next() {
 		ae := &domain.AuditEvent{}
 		var detailsJSON []byte
-		
+
 		if err := rows.Scan(
 			&ae.ID, &ae.CreatedAt, &ae.EventType, &ae.Severity, &ae.Actor, &ae.RepositoryID, &ae.ScanExecutionID, &ae.FindingID, &ae.RemediationJobID, &ae.PullRequestID, &detailsJSON, &ae.Outcome, &ae.ErrorMessage,
 		); err != nil {
 			return nil, fmt.Errorf("failed to scan audit event: %w", err)
 		}
-		
+
 		if len(detailsJSON) > 0 {
 			json.Unmarshal(detailsJSON, &ae.Details)
 		}
-		
+
 		events = append(events, ae)
 	}
-	
+
 	return events, rows.Err()
 }
 
@@ -558,7 +558,7 @@ func (ps *PostgresStore) CreateFinding(ctx context.Context, f *domain.Finding) (
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
 		RETURNING id
 	`, f.ScanExecutionID, f.RepositoryID, f.ExternalID, f.Scanner, f.Severity, f.Category, f.RuleID, f.RuleName, f.FilePath, f.StartLine, f.EndLine, f.Description, f.RemediationAdvice, f.Status, f.CreatedAt, f.UpdatedAt).Scan(&id)
-	
+
 	return id, err
 }
 
@@ -571,11 +571,11 @@ func (ps *PostgresStore) GetFindingByExternalID(ctx context.Context, repositoryI
 	`, repositoryID, externalID).Scan(
 		&f.ID, &f.CreatedAt, &f.UpdatedAt, &f.ScanExecutionID, &f.RepositoryID, &f.ExternalID, &f.Scanner, &f.Severity, &f.Category, &f.RuleID, &f.RuleName, &f.FilePath, &f.StartLine, &f.EndLine, &f.Description, &f.RemediationAdvice, &f.Status, &f.StatusChangedAt,
 	)
-	
+
 	if err == pgx.ErrNoRows {
 		return nil, nil
 	}
-	
+
 	return f, err
 }
 
@@ -585,12 +585,12 @@ func (ps *PostgresStore) ListFindingsByScan(ctx context.Context, scanExecutionID
 		SELECT id, created_at, updated_at, scan_execution_id, repository_id, external_id, scanner, severity, category, rule_id, rule_name, file_path, start_line, end_line, description, remediation_advice, status, status_changed_at
 		FROM findings WHERE scan_execution_id = $1 ORDER BY severity DESC, created_at DESC
 	`, scanExecutionID)
-	
+
 	if err != nil {
 		return nil, fmt.Errorf("failed to list findings by scan: %w", err)
 	}
 	defer rows.Close()
-	
+
 	var findings []*domain.Finding
 	for rows.Next() {
 		f := &domain.Finding{}
@@ -601,7 +601,7 @@ func (ps *PostgresStore) ListFindingsByScan(ctx context.Context, scanExecutionID
 		}
 		findings = append(findings, f)
 	}
-	
+
 	return findings, rows.Err()
 }
 
@@ -614,6 +614,6 @@ func (ps *PostgresStore) UpdateFinding(ctx context.Context, f *domain.Finding) e
 		    status = $11, updated_at = $12
 		WHERE id = $13
 	`, f.ScanExecutionID, f.Severity, f.Category, f.RuleID, f.RuleName, f.FilePath, f.StartLine, f.EndLine, f.Description, f.RemediationAdvice, f.Status, time.Now(), f.ID)
-	
+
 	return err
 }

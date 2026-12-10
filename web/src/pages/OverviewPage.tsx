@@ -2,6 +2,7 @@ import { Button, Card, EmptyState, StatusIndicator, Table, type Column } from ".
 import type { Dependency } from "../lib/api";
 import { useStatus } from "../lib/useStatus";
 import { PageHeader } from "./PlaceholderPage";
+import { useEffect, useState } from "react";
 
 const LABELS: Record<string, string> = {
   orchestrator: "Orchestrator (Go)",
@@ -23,8 +24,41 @@ const columns: Column<Dependency>[] = [
   },
 ];
 
+interface DashboardMetrics {
+  repositories: number;
+  total_findings: number;
+  findings_critical: number;
+  findings_high: number;
+  findings_medium: number;
+  findings_low: number;
+  demo_data_indicator: string;
+  demo_data_description: string;
+}
+
 export function OverviewPage() {
   const { state, refresh } = useStatus();
+  const [metrics, setMetrics] = useState<DashboardMetrics | null>(null);
+  const [metricsLoading, setMetricsLoading] = useState(false);
+  const [metricsError, setMetricsError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const fetchMetrics = async () => {
+      setMetricsLoading(true);
+      setMetricsError(null);
+      try {
+        const res = await fetch("/api/v1/dashboard/metrics");
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const json = await res.json();
+        setMetrics(json.data as DashboardMetrics);
+      } catch (err) {
+        setMetricsError(err instanceof Error ? err.message : "Failed to load metrics");
+      } finally {
+        setMetricsLoading(false);
+      }
+    };
+    fetchMetrics();
+  }, []);
+
   const refreshButton = <Button onClick={refresh}>Refresh</Button>;
 
   return (
@@ -65,10 +99,50 @@ export function OverviewPage() {
         )}
       </Card>
       <Card title="Security activity">
-        <EmptyState
-          title="No activity yet"
-          description="Findings, remediation jobs, and pull requests will be summarized here once those capabilities are implemented."
-        />
+        {metricsLoading && (
+          <p className="muted">Loading metrics…</p>
+        )}
+        {metricsError && (
+          <EmptyState
+            title="Could not load metrics"
+            description={metricsError}
+          />
+        )}
+        {metrics && (
+          <>
+            <div style={{ marginBottom: "1.5rem" }}>
+              <p style={{ marginBottom: "0.5rem", fontSize: "0.875rem", color: "#a8b5c2" }}>
+                {metrics.demo_data_description}
+              </p>
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: "1rem", marginBottom: "1.5rem" }}>
+              <div style={{ padding: "1rem", backgroundColor: "#202e38", borderRadius: "6px", border: "1px solid rgba(255,255,255,0.08)" }}>
+                <div style={{ fontSize: "0.875rem", color: "#a8b5c2", marginBottom: "0.5rem" }}>Repositories</div>
+                <div style={{ fontSize: "1.5rem", fontWeight: "600" }}>{metrics.repositories}</div>
+              </div>
+              <div style={{ padding: "1rem", backgroundColor: "#202e38", borderRadius: "6px", border: "1px solid rgba(255,255,255,0.08)" }}>
+                <div style={{ fontSize: "0.875rem", color: "#a8b5c2", marginBottom: "0.5rem" }}>Total Findings</div>
+                <div style={{ fontSize: "1.5rem", fontWeight: "600" }}>{metrics.total_findings}</div>
+              </div>
+              <div style={{ padding: "1rem", backgroundColor: "#352127", borderRadius: "6px", border: "1px solid rgba(255,255,255,0.08)" }}>
+                <div style={{ fontSize: "0.875rem", color: "#fca5a5", marginBottom: "0.5rem" }}>Critical</div>
+                <div style={{ fontSize: "1.5rem", fontWeight: "600", color: "#f87171" }}>{metrics.findings_critical}</div>
+              </div>
+              <div style={{ padding: "1rem", backgroundColor: "#352b1e", borderRadius: "6px", border: "1px solid rgba(255,255,255,0.08)" }}>
+                <div style={{ fontSize: "0.875rem", color: "#fdba74", marginBottom: "0.5rem" }}>High</div>
+                <div style={{ fontSize: "1.5rem", fontWeight: "600", color: "#fb923c" }}>{metrics.findings_high}</div>
+              </div>
+              <div style={{ padding: "1rem", backgroundColor: "#302e1d", borderRadius: "6px", border: "1px solid rgba(255,255,255,0.08)" }}>
+                <div style={{ fontSize: "0.875rem", color: "#fde68a", marginBottom: "0.5rem" }}>Medium</div>
+                <div style={{ fontSize: "1.5rem", fontWeight: "600", color: "#facc15" }}>{metrics.findings_medium}</div>
+              </div>
+              <div style={{ padding: "1rem", backgroundColor: "#1b332c", borderRadius: "6px", border: "1px solid rgba(255,255,255,0.08)" }}>
+                <div style={{ fontSize: "0.875rem", color: "#86efac", marginBottom: "0.5rem" }}>Low</div>
+                <div style={{ fontSize: "1.5rem", fontWeight: "600", color: "#4ade80" }}>{metrics.findings_low}</div>
+              </div>
+            </div>
+          </>
+        )}
       </Card>
     </>
   );
