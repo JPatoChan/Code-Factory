@@ -3,6 +3,7 @@ import { AppShell } from "./components/AppShell";
 import { NAV_ITEMS } from "./nav";
 import { OverviewPage } from "./pages/OverviewPage";
 import { RepositoriesPage } from "./pages/RepositoriesPage";
+import { FindingsPage } from "./pages/FindingsPage";
 import { PlaceholderPage } from "./pages/PlaceholderPage";
 
 export function App() {
@@ -12,7 +13,7 @@ export function App() {
         <Route index element={<OverviewPage />} />
         <Route path="/repositories" element={<RepositoriesPage />} />
         {NAV_ITEMS.filter((i) => i.path !== "/" && i.path !== "/repositories").map((i) => (
-          <Route key={i.path} path={i.path} element={<PlaceholderPage path={i.path} />} />
+          <Route key={i.path} path={i.path} element={i.path.includes("findings") ? <FindingsPage /> : <PlaceholderPage path={i.path} />} />
         ))}
         <Route path="*" element={<Navigate to="/" replace />} />
       </Route>

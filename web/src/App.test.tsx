@@ -64,9 +64,20 @@ describe("App shell", () => {
     expect(await screen.findByText("Orchestrator unreachable")).toBeInTheDocument();
   });
 
-  it("renders an empty state for unimplemented pages", () => {
+  it("renders the security findings page", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => Response.json({ data: [] })),
+    );
+
     renderAt("/findings");
-    expect(screen.getByRole("heading", { name: "Security Findings" })).toBeInTheDocument();
-    expect(screen.getByText(/No security findings yet/)).toBeInTheDocument();
+
+    expect(
+      screen.getByRole("heading", { name: "Security Findings" }),
+    ).toBeInTheDocument();
+
+    expect(
+      await screen.findByText(/No security findings/i),
+    ).toBeInTheDocument();
   });
 });
