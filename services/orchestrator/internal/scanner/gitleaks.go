@@ -1,0 +1,83 @@
+package scanner
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os/exec"
+)
+
+// GitLeaksMatch represents a secret match from Gitleaks.
+type GitLeaksMatch struct {
+	Description string `json:"Description"`
+	StartLine   int    `json:"StartLine"`
+	EndLine     int    `json:"EndLine"`
+	StartColumn int    `json:"StartColumn"`
+	EndColumn   int    `json:"EndColumn"`
+	Secret      string `json:"Secret"`
+	File        string `json:"File"`
+	Match       string `json:"Match"`
+	Tags        []string `json:"Tags"`
+	RuleID      string `json:"RuleID"`
+}
+
+// GitLeaksResult represents Gitleaks JSON output.
+type GitLeaksResult struct {
+	Results []GitLeaksMatch `json:"results"`
+}
+
+// GitLeaks implements the Scanner interface for Gitleaks.
+type GitLeaks struct{}
+
+// NewGitLeaks creates a new GitLeaks scanner instance.
+func NewGitLeaks() *GitLeaks {
+	return &GitLeaks{}
+}
+
+// Name returns the scanner name.
+func (g *GitLeaks) Name() string {
+	return "gitleaks"
+}
+
+// Scan runs Gitleaks on a repository and returns normalized findings.
+func (g *GitLeaks) Scan(ctx context.Context, repoPath string) ([]Finding, error) {
+	cmd := exec.CommandContext(ctx, "gitleaks", "detect", "--source", "local", "--verbose", "--json-version", "2", "--report-path", "-", repoPath)
+	
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	
+	// Gitleaks exits 1 if secrets are found
+	_ = cmd.Run()
+	
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("gitleaks scan cancelled or timeout: %w", ctx.Err())
+	}
+	
+	var result GitLeaksResult
+	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+		return nil, fmt.Errorf("failed to parse gitleaks output: %w", err)
+	}
+	
+	var findings []Finding
+	
+	for _, match := range result.Results {
+		// Never include the actual secret in finding data
+		finding := Finding{
+			ExternalID:        fmt.Sprintf("gitleaks_%s_%s_%d", match.RuleID, match.File, match.StartLine),
+			Severity:          "critical",
+			Category:          "secret",
+			RuleID:            match.RuleID,
+			RuleName:          match.Description,
+			FilePath:          match.File,
+			StartLine:         match.StartLine,
+			EndLine:           &match.EndLine,
+			Description:       "Potential secret exposure detected",
+			RemediationAdvice: "Remove the secret from the repository and rotate credentials. Refer to your security policy for handling exposed secrets.",
+		}
+		findings = append(findings, finding)
+	}
+	
+	return findings, nil
+}

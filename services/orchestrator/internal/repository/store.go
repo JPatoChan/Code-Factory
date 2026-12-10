@@ -24,9 +24,13 @@ type Store interface {
 
 	// Findings
 	StoreFinding(ctx context.Context, f *domain.Finding) (int64, error)
+	CreateFinding(ctx context.Context, f *domain.Finding) (int64, error)
 	GetFinding(ctx context.Context, id int64) (*domain.Finding, error)
+	GetFindingByExternalID(ctx context.Context, repositoryID int64, externalID string) (*domain.Finding, error)
 	ListFindings(ctx context.Context, repositoryID int64) ([]*domain.Finding, error)
+	ListFindingsByScan(ctx context.Context, scanExecutionID int64) ([]*domain.Finding, error)
 	FindingsByStatus(ctx context.Context, repositoryID int64, status string) ([]*domain.Finding, error)
+	UpdateFinding(ctx context.Context, f *domain.Finding) error
 	UpdateFindingStatus(ctx context.Context, id int64, status string) error
 
 	// Remediation Jobs

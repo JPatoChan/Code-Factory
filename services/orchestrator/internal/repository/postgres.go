@@ -549,3 +549,71 @@ func (ps *PostgresStore) ListAuditEvents(ctx context.Context, filters map[string
 	
 	return events, rows.Err()
 }
+
+// CreateFinding creates a new finding (alias for StoreFinding).
+func (ps *PostgresStore) CreateFinding(ctx context.Context, f *domain.Finding) (int64, error) {
+	var id int64
+	err := ps.db.QueryRow(ctx, `
+		INSERT INTO findings (scan_execution_id, repository_id, external_id, scanner, severity, category, rule_id, rule_name, file_path, start_line, end_line, description, remediation_advice, status, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+		RETURNING id
+	`, f.ScanExecutionID, f.RepositoryID, f.ExternalID, f.Scanner, f.Severity, f.Category, f.RuleID, f.RuleName, f.FilePath, f.StartLine, f.EndLine, f.Description, f.RemediationAdvice, f.Status, f.CreatedAt, f.UpdatedAt).Scan(&id)
+	
+	return id, err
+}
+
+// GetFindingByExternalID retrieves a finding by external scanner ID.
+func (ps *PostgresStore) GetFindingByExternalID(ctx context.Context, repositoryID int64, externalID string) (*domain.Finding, error) {
+	f := &domain.Finding{}
+	err := ps.db.QueryRow(ctx, `
+		SELECT id, created_at, updated_at, scan_execution_id, repository_id, external_id, scanner, severity, category, rule_id, rule_name, file_path, start_line, end_line, description, remediation_advice, status, status_changed_at
+		FROM findings WHERE repository_id = $1 AND external_id = $2
+	`, repositoryID, externalID).Scan(
+		&f.ID, &f.CreatedAt, &f.UpdatedAt, &f.ScanExecutionID, &f.RepositoryID, &f.ExternalID, &f.Scanner, &f.Severity, &f.Category, &f.RuleID, &f.RuleName, &f.FilePath, &f.StartLine, &f.EndLine, &f.Description, &f.RemediationAdvice, &f.Status, &f.StatusChangedAt,
+	)
+	
+	if err == pgx.ErrNoRows {
+		return nil, nil
+	}
+	
+	return f, err
+}
+
+// ListFindingsByScan retrieves findings for a specific scan execution.
+func (ps *PostgresStore) ListFindingsByScan(ctx context.Context, scanExecutionID int64) ([]*domain.Finding, error) {
+	rows, err := ps.db.Query(ctx, `
+		SELECT id, created_at, updated_at, scan_execution_id, repository_id, external_id, scanner, severity, category, rule_id, rule_name, file_path, start_line, end_line, description, remediation_advice, status, status_changed_at
+		FROM findings WHERE scan_execution_id = $1 ORDER BY severity DESC, created_at DESC
+	`, scanExecutionID)
+	
+	if err != nil {
+		return nil, fmt.Errorf("failed to list findings by scan: %w", err)
+	}
+	defer rows.Close()
+	
+	var findings []*domain.Finding
+	for rows.Next() {
+		f := &domain.Finding{}
+		if err := rows.Scan(
+			&f.ID, &f.CreatedAt, &f.UpdatedAt, &f.ScanExecutionID, &f.RepositoryID, &f.ExternalID, &f.Scanner, &f.Severity, &f.Category, &f.RuleID, &f.RuleName, &f.FilePath, &f.StartLine, &f.EndLine, &f.Description, &f.RemediationAdvice, &f.Status, &f.StatusChangedAt,
+		); err != nil {
+			return nil, fmt.Errorf("failed to scan finding: %w", err)
+		}
+		findings = append(findings, f)
+	}
+	
+	return findings, rows.Err()
+}
+
+// UpdateFinding updates an existing finding.
+func (ps *PostgresStore) UpdateFinding(ctx context.Context, f *domain.Finding) error {
+	_, err := ps.db.Exec(ctx, `
+		UPDATE findings 
+		SET scan_execution_id = $1, severity = $2, category = $3, rule_id = $4, rule_name = $5, 
+		    file_path = $6, start_line = $7, end_line = $8, description = $9, remediation_advice = $10,
+		    status = $11, updated_at = $12
+		WHERE id = $13
+	`, f.ScanExecutionID, f.Severity, f.Category, f.RuleID, f.RuleName, f.FilePath, f.StartLine, f.EndLine, f.Description, f.RemediationAdvice, f.Status, time.Now(), f.ID)
+	
+	return err
+}

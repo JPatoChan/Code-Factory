@@ -35,23 +35,30 @@ type RegisterInput struct {
 
 // Register registers a new repository.
 func (rs *RepositoriesService) Register(ctx context.Context, input RegisterInput) (*domain.Repository, error) {
-	// Validate URL format
-	parsedURL, err := url.Parse(input.URL)
-	if err != nil || parsedURL.Scheme == "" || parsedURL.Host == "" {
-		return nil, errors.New("invalid repository URL")
+	// Validate URL format - allow both remote URLs and local paths
+	var owner, name string
+	
+	// Check if it's a local path
+	if input.URL[0:1] == "/" {
+		// Local path
+		owner, name = extractOwnerAndNameFromPath(input.URL)
+	} else {
+		// Remote URL
+		parsedURL, err := url.Parse(input.URL)
+		if err != nil || parsedURL.Scheme == "" || parsedURL.Host == "" {
+			return nil, errors.New("invalid repository URL")
+		}
+		owner, name = extractOwnerAndName(input.URL)
+	}
+	
+	if owner == "" || name == "" {
+		return nil, errors.New("unable to extract owner and repository name from URL")
 	}
 
 	// Check for duplicate
 	existing, _ := rs.store.GetRepositoryByURL(ctx, input.URL)
 	if existing != nil {
 		return nil, fmt.Errorf("repository %s already registered", input.URL)
-	}
-
-	// Extract owner and name from URL (e.g., https://github.com/owner/name)
-	// This is a simplified extraction; real implementations should handle various Git hosting patterns
-	owner, name := extractOwnerAndName(input.URL)
-	if owner == "" || name == "" {
-		return nil, errors.New("unable to extract owner and repository name from URL")
 	}
 
 	repo := &domain.Repository{
@@ -196,4 +203,16 @@ func isValidStatus(status string) bool {
 		"removed":    true,
 	}
 	return validStatuses[status]
+}
+
+// extractOwnerAndNameFromPath extracts owner and name from a local path.
+func extractOwnerAndNameFromPath(path string) (owner, name string) {
+	// Use the last two path components
+	parts := split(path, '/')
+	if len(parts) >= 2 {
+		return parts[len(parts)-2], parts[len(parts)-1]
+	} else if len(parts) == 1 {
+		return "local", parts[0]
+	}
+	return "", ""
 }

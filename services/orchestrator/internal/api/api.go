@@ -44,6 +44,7 @@ type Server struct {
 	timeout  time.Duration
 	store    repository.Store
 	repos    *service.RepositoriesService
+	scans    *service.ScanService
 }
 
 func New(log *slog.Logger, required, optional []platform.Checker, timeout time.Duration, store repository.Store) http.Handler {
@@ -54,6 +55,7 @@ func New(log *slog.Logger, required, optional []platform.Checker, timeout time.D
 		timeout:  timeout,
 		store:    store,
 		repos:    service.NewRepositoriesService(log, store),
+		scans:    service.NewScanService(log, store),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.health)
@@ -66,6 +68,16 @@ func New(log *slog.Logger, required, optional []platform.Checker, timeout time.D
 	mux.HandleFunc("GET /api/v1/repositories/{id}", s.getRepository)
 	mux.HandleFunc("PUT /api/v1/repositories/{id}", s.updateRepository)
 	mux.HandleFunc("DELETE /api/v1/repositories/{id}", s.deleteRepository)
+	
+	// Scan endpoints
+	mux.HandleFunc("POST /api/v1/repositories/{id}/scans", s.initiateScan)
+	mux.HandleFunc("GET /api/v1/repositories/{id}/scans", s.listScans)
+	mux.HandleFunc("GET /api/v1/scans/{id}", s.getScan)
+	mux.HandleFunc("POST /api/v1/scans/{id}/execute", s.executeScan)
+	mux.HandleFunc("GET /api/v1/scans/{id}/findings", s.getScanFindings)
+	
+	// Finding endpoints
+	mux.HandleFunc("GET /api/v1/repositories/{id}/findings", s.getRepositoryFindings)
 	
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "resource not found")
@@ -286,4 +298,213 @@ func (s *Server) deleteRepository(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, envelope{Data: map[string]string{"status": "deleted"}})
+}
+
+// Scan request types
+type initiateScanRequest struct {
+	ScanType     string   `json:"scan_type"`     // full, incremental, targeted
+	TriggeredBy  string   `json:"triggered_by"`  // manual, scheduled, webhook
+	Scanners     []string `json:"scanners,omitempty"`
+}
+
+type scanResponse struct {
+	ID           int64   `json:"id"`
+	RepositoryID int64   `json:"repository_id"`
+	ScanType     string  `json:"scan_type"`
+	TriggeredBy  string  `json:"triggered_by"`
+	Status       string  `json:"status"`
+	FindingsCount int    `json:"findings_count"`
+	StartedAt    *time.Time `json:"started_at,omitempty"`
+	CompletedAt  *time.Time `json:"completed_at,omitempty"`
+	ErrorMessage *string `json:"error_message,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+type findingResponse struct {
+	ID                int64   `json:"id"`
+	ScanExecutionID   int64   `json:"scan_execution_id"`
+	RepositoryID      int64   `json:"repository_id"`
+	ExternalID        string  `json:"external_id"`
+	Scanner           string  `json:"scanner"`
+	Severity          string  `json:"severity"`
+	Category          string  `json:"category"`
+	RuleID            *string `json:"rule_id,omitempty"`
+	RuleName          string  `json:"rule_name"`
+	FilePath          string  `json:"file_path"`
+	StartLine         *int    `json:"start_line,omitempty"`
+	EndLine           *int    `json:"end_line,omitempty"`
+	Description       *string `json:"description,omitempty"`
+	RemediationAdvice *string `json:"remediation_advice,omitempty"`
+	Status            string  `json:"status"`
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
+}
+
+func toScanResponse(scan *domain.ScanExecution) scanResponse {
+	return scanResponse{
+		ID:            scan.ID,
+		RepositoryID:  scan.RepositoryID,
+		ScanType:      scan.ScanType,
+		TriggeredBy:   scan.TriggeredBy,
+		Status:        scan.Status,
+		FindingsCount: scan.FindingsCount,
+		StartedAt:     scan.StartedAt,
+		CompletedAt:   scan.CompletedAt,
+		ErrorMessage:  scan.ErrorMessage,
+		CreatedAt:     scan.CreatedAt,
+		UpdatedAt:     scan.UpdatedAt,
+	}
+}
+
+func toFindingResponse(f *domain.Finding) findingResponse {
+	return findingResponse{
+		ID:                f.ID,
+		ScanExecutionID:   f.ScanExecutionID,
+		RepositoryID:      f.RepositoryID,
+		ExternalID:        f.ExternalID,
+		Scanner:           f.Scanner,
+		Severity:          f.Severity,
+		Category:          f.Category,
+		RuleID:            f.RuleID,
+		RuleName:          f.RuleName,
+		FilePath:          f.FilePath,
+		StartLine:         f.StartLine,
+		EndLine:           f.EndLine,
+		Description:       f.Description,
+		RemediationAdvice: f.RemediationAdvice,
+		Status:            f.Status,
+		CreatedAt:         f.CreatedAt,
+		UpdatedAt:         f.UpdatedAt,
+	}
+}
+
+func (s *Server) initiateScan(w http.ResponseWriter, r *http.Request) {
+	idStr := r.PathValue("id")
+	repoID, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "invalid repository ID")
+		return
+	}
+
+	var req initiateScanRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "failed to parse request")
+		return
+	}
+
+	scan, err := s.scans.InitiateScan(r.Context(), repoID, req.ScanType, req.TriggeredBy, req.Scanners)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "scan_failed", err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusAccepted, envelope{Data: toScanResponse(scan)})
+}
+
+func (s *Server) listScans(w http.ResponseWriter, r *http.Request) {
+	idStr := r.PathValue("id")
+	repoID, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "invalid repository ID")
+		return
+	}
+
+	scans, err := s.store.ListScanExecutions(r.Context(), repoID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "list_failed", "failed to list scans")
+		return
+	}
+
+	var responses []scanResponse
+	for _, scan := range scans {
+		responses = append(responses, toScanResponse(scan))
+	}
+
+	writeJSON(w, http.StatusOK, envelope{Data: responses})
+}
+
+func (s *Server) getScan(w http.ResponseWriter, r *http.Request) {
+	idStr := r.PathValue("id")
+	scanID, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "invalid scan ID")
+		return
+	}
+
+	scan, err := s.store.GetScanExecution(r.Context(), scanID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "scan not found")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, envelope{Data: toScanResponse(scan)})
+}
+
+func (s *Server) getScanFindings(w http.ResponseWriter, r *http.Request) {
+	idStr := r.PathValue("id")
+	scanID, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "invalid scan ID")
+		return
+	}
+
+	findings, err := s.store.ListFindingsByScan(r.Context(), scanID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "list_failed", "failed to list findings")
+		return
+	}
+
+	var responses []findingResponse
+	for _, f := range findings {
+		responses = append(responses, toFindingResponse(f))
+	}
+
+	writeJSON(w, http.StatusOK, envelope{Data: responses})
+}
+
+func (s *Server) getRepositoryFindings(w http.ResponseWriter, r *http.Request) {
+	idStr := r.PathValue("id")
+	repoID, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "invalid repository ID")
+		return
+	}
+
+	findings, err := s.store.ListFindings(r.Context(), repoID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "list_failed", "failed to list findings")
+		return
+	}
+
+	var responses []findingResponse
+	for _, f := range findings {
+		responses = append(responses, toFindingResponse(f))
+	}
+
+	writeJSON(w, http.StatusOK, envelope{Data: responses})
+}
+
+func (s *Server) executeScan(w http.ResponseWriter, r *http.Request) {
+	idStr := r.PathValue("id")
+	scanID, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "invalid scan ID")
+		return
+	}
+
+	scan, err := s.store.GetScanExecution(r.Context(), scanID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "scan not found")
+		return
+	}
+
+	// Execute the scan asynchronously
+	go func() {
+		if err := s.scans.ExecuteScan(context.Background(), scanID, scan.RepositoryID, nil); err != nil {
+			s.log.ErrorContext(context.Background(), "scan execution failed", "scan_id", scanID, "error", err)
+		}
+	}()
+
+	writeJSON(w, http.StatusOK, envelope{Data: map[string]string{"status": "executing"}})
 }
