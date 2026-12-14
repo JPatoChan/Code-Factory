@@ -51,6 +51,10 @@ Review and investigate security findings through a searchable inventory with sev
 - Expandable finding details
 - Severity-based vulnerability classification
 - Scan execution and finding persistence models
+- Enforced repository authorization before scan initiation and execution
+- Duplicate scan execution prevention through atomic status transitions
+- Persistent audit event logging for scan lifecycle actions
+- Read-only audit events API with bounded pagination
 - REST API endpoints for repository and finding management
 - Reproducible synthetic demonstration data
 - Containerized application services
@@ -188,7 +192,10 @@ Selected implemented endpoints:
 | POST | /api/v1/repositories | Register a repository |
 | DELETE | /api/v1/repositories/{id} | Remove a repository |
 | GET | /api/v1/repositories/{id}/findings | List repository findings |
+| POST | /api/v1/repositories/{id}/scans | Initiate a scan (requires authorized repository) |
+| POST | /api/v1/scans/{id}/execute | Execute a queued scan (403 if unauthorized, 409 if not queued) |
 | GET | /api/v1/scans/{id}/findings | List scan findings |
+| GET | /api/v1/audit-events | List audit events (paginated, max 200 per page) |
 
 ## Testing
 
@@ -214,9 +221,10 @@ go test ./...
 
 ## Security and Design Principles
 
-- Explicit authorization before repository scanning
+- Explicit authorization before repository scanning, enforced at scan initiation and execution
 - Separation of orchestration and remediation responsibilities
 - Persistent security findings and execution records
+- Database-backed audit events for scan lifecycle actions
 - Traceable remediation and validation workflows
 - Isolated execution as a design objective
 - Clear distinction between demonstration and real security data

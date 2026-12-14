@@ -4,6 +4,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -79,6 +80,9 @@ func New(log *slog.Logger, required, optional []platform.Checker, timeout time.D
 
 	// Finding endpoints
 	mux.HandleFunc("GET /api/v1/repositories/{id}/findings", s.getRepositoryFindings)
+
+	// Audit endpoints (read-only)
+	mux.HandleFunc("GET /api/v1/audit-events", s.listAuditEvents)
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "resource not found")
@@ -438,6 +442,10 @@ func (s *Server) initiateScan(w http.ResponseWriter, r *http.Request) {
 
 	scan, err := s.scans.InitiateScan(r.Context(), repoID, req.ScanType, req.TriggeredBy, req.Scanners)
 	if err != nil {
+		if errors.Is(err, service.ErrRepositoryNotAuthorized) {
+			writeError(w, http.StatusForbidden, "repository_not_authorized", "repository is not authorized for scanning")
+			return
+		}
 		writeError(w, http.StatusBadRequest, "scan_failed", err.Error())
 		return
 	}
@@ -536,18 +544,105 @@ func (s *Server) executeScan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	scan, err := s.store.GetScanExecution(r.Context(), scanID)
+	// Authorization and the atomic queued->running transition happen
+	// synchronously, before any cloning or scanning starts.
+	scan, err := s.scans.PrepareExecution(r.Context(), scanID)
 	if err != nil {
-		writeError(w, http.StatusNotFound, "not_found", "scan not found")
+		switch {
+		case errors.Is(err, service.ErrRepositoryNotAuthorized):
+			writeError(w, http.StatusForbidden, "repository_not_authorized", "repository is not authorized for scanning")
+		case errors.Is(err, service.ErrScanNotQueued):
+			writeError(w, http.StatusConflict, "scan_not_queued", "scan is not in a queued state")
+		default:
+			writeError(w, http.StatusNotFound, "not_found", "scan not found")
+		}
 		return
 	}
 
 	// Execute the scan asynchronously
 	go func() {
-		if err := s.scans.ExecuteScan(context.Background(), scanID, scan.RepositoryID, nil); err != nil {
+		if err := s.scans.ExecuteScan(context.Background(), scan, nil); err != nil {
 			s.log.ErrorContext(context.Background(), "scan execution failed", "scan_id", scanID, "error", err)
 		}
 	}()
 
 	writeJSON(w, http.StatusOK, envelope{Data: map[string]string{"status": "executing"}})
+}
+
+type auditEventResponse struct {
+	ID              int64          `json:"id"`
+	CreatedAt       time.Time      `json:"created_at"`
+	EventType       string         `json:"event_type"`
+	Severity        string         `json:"severity"`
+	Actor           *string        `json:"actor,omitempty"`
+	RepositoryID    *int64         `json:"repository_id,omitempty"`
+	ScanExecutionID *int64         `json:"scan_execution_id,omitempty"`
+	Details         map[string]any `json:"details,omitempty"`
+	Outcome         *string        `json:"outcome,omitempty"`
+	ErrorMessage    *string        `json:"error_message,omitempty"`
+}
+
+func (s *Server) listAuditEvents(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	filters := map[string]interface{}{}
+
+	// Bounded pagination: default 50, maximum 200.
+	limit := 50
+	if v := q.Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 200 {
+			writeError(w, http.StatusBadRequest, "invalid_limit", "limit must be between 1 and 200")
+			return
+		}
+		limit = n
+	}
+	filters["limit"] = limit
+
+	if v := q.Get("offset"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			writeError(w, http.StatusBadRequest, "invalid_offset", "offset must be a non-negative integer")
+			return
+		}
+		filters["offset"] = n
+	}
+
+	if v := q.Get("event_type"); v != "" {
+		filters["event_type"] = v
+	}
+	if v := q.Get("severity"); v != "" {
+		filters["severity"] = v
+	}
+	if v := q.Get("repository_id"); v != "" {
+		id, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_id", "invalid repository ID")
+			return
+		}
+		filters["repository_id"] = id
+	}
+
+	events, err := s.store.ListAuditEvents(r.Context(), filters)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "list_failed", "failed to list audit events")
+		return
+	}
+
+	responses := make([]auditEventResponse, 0, len(events))
+	for _, e := range events {
+		responses = append(responses, auditEventResponse{
+			ID:              e.ID,
+			CreatedAt:       e.CreatedAt,
+			EventType:       e.EventType,
+			Severity:        e.Severity,
+			Actor:           e.Actor,
+			RepositoryID:    e.RepositoryID,
+			ScanExecutionID: e.ScanExecutionID,
+			Details:         e.Details,
+			Outcome:         e.Outcome,
+			ErrorMessage:    e.ErrorMessage,
+		})
+	}
+
+	writeJSON(w, http.StatusOK, envelope{Data: responses})
 }

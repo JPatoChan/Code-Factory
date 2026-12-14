@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -13,6 +14,14 @@ import (
 	"github.com/pakoanalytics/codefactory/orchestrator/internal/repository"
 	"github.com/pakoanalytics/codefactory/orchestrator/internal/scanner"
 )
+
+// Typed errors for authorization and scan lifecycle enforcement.
+var (
+	ErrRepositoryNotAuthorized = errors.New("repository is not authorized for scanning")
+	ErrScanNotQueued           = errors.New("scan is not in a queued state")
+)
+
+const auditActor = "orchestrator"
 
 // ScanService orchestrates security scanning workflows.
 type ScanService struct {
@@ -28,6 +37,26 @@ func NewScanService(log *slog.Logger, store repository.Store) *ScanService {
 	}
 }
 
+// audit persists an audit event. Persistence failures are logged at error
+// level so they are never silently discarded.
+func (s *ScanService) audit(ctx context.Context, ev *domain.AuditEvent) {
+	if _, err := s.store.LogAuditEvent(ctx, ev); err != nil {
+		s.log.ErrorContext(ctx, "failed to persist audit event", "event_type", ev.EventType, "error", err)
+	}
+}
+
+func auditEvent(eventType, severity, outcome string, repoID, scanID *int64) *domain.AuditEvent {
+	actor := auditActor
+	return &domain.AuditEvent{
+		EventType:       eventType,
+		Severity:        severity,
+		Actor:           &actor,
+		RepositoryID:    repoID,
+		ScanExecutionID: scanID,
+		Outcome:         &outcome,
+	}
+}
+
 // InitiateScan starts a new security scan for a repository.
 func (s *ScanService) InitiateScan(ctx context.Context, repositoryID int64, scanType string, triggeredBy string, scannerNames []string) (*domain.ScanExecution, error) {
 	repo, err := s.store.GetRepository(ctx, repositoryID)
@@ -37,6 +66,11 @@ func (s *ScanService) InitiateScan(ctx context.Context, repositoryID int64, scan
 
 	if repo == nil {
 		return nil, fmt.Errorf("repository not found")
+	}
+
+	if !repo.Authorized {
+		s.audit(ctx, auditEvent("scan_denied_unauthorized", "warning", "failure", &repositoryID, nil))
+		return nil, ErrRepositoryNotAuthorized
 	}
 
 	// Create scan execution record
@@ -56,35 +90,65 @@ func (s *ScanService) InitiateScan(ctx context.Context, repositoryID int64, scan
 	scanExecution.CreatedAt = time.Now()
 	scanExecution.UpdatedAt = time.Now()
 
-	// Log audit event
+	s.audit(ctx, auditEvent("scan_initiated", "info", "success", &repositoryID, &scanID))
 	s.log.InfoContext(ctx, "scan initiated", "scan_id", scanID, "repo_id", repositoryID, "triggered_by", triggeredBy)
 
 	return scanExecution, nil
 }
 
-// ExecuteScan runs the actual scanning against a repository.
-func (s *ScanService) ExecuteScan(ctx context.Context, scanExecutionID int64, repositoryID int64, scannerNames []string) error {
+// PrepareExecution validates authorization and atomically transitions the scan
+// from queued to running. It must be called before Run and before any
+// repository content is cloned or scanned.
+func (s *ScanService) PrepareExecution(ctx context.Context, scanExecutionID int64) (*domain.ScanExecution, error) {
 	scan, err := s.store.GetScanExecution(ctx, scanExecutionID)
 	if err != nil {
-		return fmt.Errorf("failed to retrieve scan execution: %w", err)
+		return nil, fmt.Errorf("failed to retrieve scan execution: %w", err)
 	}
+
+	repo, err := s.store.GetRepository(ctx, scan.RepositoryID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to retrieve repository: %w", err)
+	}
+	if repo == nil {
+		return nil, fmt.Errorf("repository not found")
+	}
+
+	if !repo.Authorized {
+		s.audit(ctx, auditEvent("scan_denied_unauthorized", "warning", "failure", &scan.RepositoryID, &scanExecutionID))
+		return nil, ErrRepositoryNotAuthorized
+	}
+
+	// Atomic queued -> running transition prevents duplicate execution.
+	ok, err := s.store.TransitionScanExecutionStatus(ctx, scanExecutionID, "queued", "running")
+	if err != nil {
+		return nil, fmt.Errorf("failed to transition scan status: %w", err)
+	}
+	if !ok {
+		return nil, ErrScanNotQueued
+	}
+
+	s.audit(ctx, auditEvent("scan_started", "info", "success", &scan.RepositoryID, &scanExecutionID))
+	return scan, nil
+}
+
+// ExecuteScan runs the actual scanning against a repository. PrepareExecution
+// must have succeeded for this scan before calling it.
+func (s *ScanService) ExecuteScan(ctx context.Context, scan *domain.ScanExecution, scannerNames []string) error {
+	scanExecutionID := scan.ID
+	repositoryID := scan.RepositoryID
 
 	repo, err := s.store.GetRepository(ctx, repositoryID)
 	if err != nil {
 		return fmt.Errorf("failed to retrieve repository: %w", err)
 	}
 
-	// Mark scan as running
 	startTime := time.Now()
-	if err := s.store.UpdateScanExecutionStatus(ctx, scanExecutionID, "running", nil); err != nil {
-		s.log.ErrorContext(ctx, "failed to update scan status to running", "scan_id", scanExecutionID, "error", err)
-	}
 
 	// Prepare temporary workspace
 	workspaceDir := filepath.Join(os.TempDir(), fmt.Sprintf("scan_%d_%d", repositoryID, scanExecutionID))
 	if err := os.MkdirAll(workspaceDir, 0755); err != nil {
 		errorMsg := fmt.Sprintf("failed to create workspace: %v", err)
-		s.updateScanFailure(ctx, scanExecutionID, errorMsg)
+		s.updateScanFailure(ctx, scanExecutionID, repositoryID, errorMsg)
 		return err
 	}
 
@@ -99,7 +163,7 @@ func (s *ScanService) ExecuteScan(ctx context.Context, scanExecutionID int64, re
 	repoPath := filepath.Join(workspaceDir, "repo")
 	if err := cloneRepository(ctx, repo.URL, repoPath); err != nil {
 		errorMsg := fmt.Sprintf("failed to prepare repository: %v", err)
-		s.updateScanFailure(ctx, scanExecutionID, errorMsg)
+		s.updateScanFailure(ctx, scanExecutionID, repositoryID, errorMsg)
 		return err
 	}
 
@@ -168,14 +232,25 @@ func (s *ScanService) ExecuteScan(ctx context.Context, scanExecutionID int64, re
 		s.log.ErrorContext(ctx, "failed to update final scan status", "scan_id", scanExecutionID, "error", err)
 	}
 
+	if status == "completed" {
+		s.audit(ctx, auditEvent("scan_completed", "info", "success", &repositoryID, &scanExecutionID))
+	} else {
+		ev := auditEvent("scan_failed", "error", "failure", &repositoryID, &scanExecutionID)
+		ev.ErrorMessage = errorMsg
+		s.audit(ctx, ev)
+	}
+
 	return nil
 }
 
-func (s *ScanService) updateScanFailure(ctx context.Context, scanExecutionID int64, errorMsg string) {
+func (s *ScanService) updateScanFailure(ctx context.Context, scanExecutionID, repositoryID int64, errorMsg string) {
 	msg := errorMsg
 	if err := s.store.UpdateScanExecutionStatus(ctx, scanExecutionID, "failed", &msg); err != nil {
 		s.log.ErrorContext(ctx, "failed to update scan status to failed", "scan_id", scanExecutionID, "error", err)
 	}
+	ev := auditEvent("scan_failed", "error", "failure", &repositoryID, &scanExecutionID)
+	ev.ErrorMessage = &msg
+	s.audit(ctx, ev)
 }
 
 // determineScanners returns the list of scanners to execute.

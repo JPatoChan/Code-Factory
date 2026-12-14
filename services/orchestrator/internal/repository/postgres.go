@@ -199,6 +199,22 @@ func (ps *PostgresStore) UpdateScanExecutionStatus(ctx context.Context, id int64
 	return err
 }
 
+// TransitionScanExecutionStatus atomically transitions a scan execution's
+// status, succeeding only when the current status matches fromStatus.
+func (ps *PostgresStore) TransitionScanExecutionStatus(ctx context.Context, id int64, fromStatus, toStatus string) (bool, error) {
+	tag, err := ps.db.Exec(ctx, `
+		UPDATE scan_executions
+		SET status = $1,
+		    started_at = CASE WHEN $1 = 'running' THEN NOW() ELSE started_at END,
+		    updated_at = NOW()
+		WHERE id = $2 AND status = $3
+	`, toStatus, id, fromStatus)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
 // StoreFinding stores a new finding in the database.
 func (ps *PostgresStore) StoreFinding(ctx context.Context, f *domain.Finding) (int64, error) {
 	var id int64
@@ -521,7 +537,16 @@ func (ps *PostgresStore) ListAuditEvents(ctx context.Context, filters map[string
 		argNum++
 	}
 
-	query += " ORDER BY created_at DESC LIMIT 1000"
+	// Bounded pagination: callers may narrow the limit but never exceed the cap.
+	limit := 50
+	if l, ok := filters["limit"].(int); ok && l > 0 && l <= 200 {
+		limit = l
+	}
+	offset := 0
+	if o, ok := filters["offset"].(int); ok && o > 0 {
+		offset = o
+	}
+	query += fmt.Sprintf(" ORDER BY created_at DESC LIMIT %d OFFSET %d", limit, offset)
 
 	rows, err := ps.db.Query(ctx, query, args...)
 	if err != nil {

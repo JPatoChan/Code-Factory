@@ -21,6 +21,9 @@ type Store interface {
 	GetScanExecution(ctx context.Context, id int64) (*domain.ScanExecution, error)
 	ListScanExecutions(ctx context.Context, repositoryID int64) ([]*domain.ScanExecution, error)
 	UpdateScanExecutionStatus(ctx context.Context, id int64, status string, errorMsg *string) error
+	// TransitionScanExecutionStatus atomically moves a scan from one status to
+	// another, returning false when the scan was not in the expected status.
+	TransitionScanExecutionStatus(ctx context.Context, id int64, fromStatus, toStatus string) (bool, error)
 
 	// Findings
 	StoreFinding(ctx context.Context, f *domain.Finding) (int64, error)
