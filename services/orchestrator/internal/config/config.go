@@ -17,6 +17,7 @@ type Config struct {
 	RedisURL       string
 	RemediationURL string
 	ProbeTimeout   time.Duration
+	APIKey         string // never logged or exposed
 }
 
 // Load reads configuration from the process environment.
@@ -29,6 +30,7 @@ func load(get func(string) string) (Config, error) {
 		RedisURL:       get("REDIS_URL"),
 		RemediationURL: or(get("REMEDIATION_URL"), "http://localhost:8000"),
 		ProbeTimeout:   2 * time.Second,
+		APIKey:         get("ORCHESTRATOR_API_KEY"),
 	}
 	if err := c.LogLevel.UnmarshalText([]byte(or(strings.ToUpper(get("LOG_LEVEL")), "INFO"))); err != nil {
 		return c, fmt.Errorf("invalid LOG_LEVEL: %w", err)

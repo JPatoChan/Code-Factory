@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
 )
@@ -42,27 +43,38 @@ func (g *GitLeaks) Name() string {
 
 // Scan runs Gitleaks on a repository and returns normalized findings.
 func (g *GitLeaks) Scan(ctx context.Context, repoPath string) ([]Finding, error) {
-	cmd := exec.CommandContext(ctx, "gitleaks", "detect", "--source", "local", "--verbose", "--json-version", "2", "--report-path", "-", repoPath)
-	
+	cmd := exec.CommandContext(ctx, "gitleaks", "detect", "--source", repoPath, "--no-banner", "--report-format", "json", "--report-path", "/dev/stdout")
+
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	
-	// Gitleaks exits 1 if secrets are found
-	_ = cmd.Run()
-	
+
+	// Gitleaks exits 0 when clean, 1 when leaks are found; anything else is a failure.
+	err := cmd.Run()
+
 	if ctx.Err() != nil {
 		return nil, fmt.Errorf("gitleaks scan cancelled or timeout: %w", ctx.Err())
 	}
-	
-	var result GitLeaksResult
-	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
-		return nil, fmt.Errorf("failed to parse gitleaks output: %w", err)
+
+	if err != nil {
+		var exitErr *exec.ExitError
+		if !(errors.As(err, &exitErr) && exitErr.ExitCode() == 1) {
+			return nil, fmt.Errorf("gitleaks execution failed: %w: %s", err, stderr.String())
+		}
 	}
-	
+
+	// Gitleaks reports a top-level JSON array of matches.
+	var matches []GitLeaksMatch
+	out := bytes.TrimSpace(stdout.Bytes())
+	if len(out) > 0 {
+		if err := json.Unmarshal(out, &matches); err != nil {
+			return nil, fmt.Errorf("failed to parse gitleaks output: %w", err)
+		}
+	}
+
 	var findings []Finding
-	
-	for _, match := range result.Results {
+
+	for _, match := range matches {
 		// Never include the actual secret in finding data
 		finding := Finding{
 			ExternalID:        fmt.Sprintf("gitleaks_%s_%s_%d", match.RuleID, match.File, match.StartLine),

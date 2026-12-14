@@ -19,8 +19,9 @@ RUN python3 -m pip install --no-cache-dir --break-system-packages semgrep
 # Install Trivy
 RUN curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
 
-# Install Gitleaks binary
-RUN curl -L https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/gitleaks-linux-x64 -o /usr/local/bin/gitleaks && \
+# Install Gitleaks binary (release assets are tarballs)
+RUN curl -sfL https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/gitleaks_8.21.2_linux_x64.tar.gz \
+    | tar -xz -C /usr/local/bin gitleaks && \
     chmod +x /usr/local/bin/gitleaks
 
 RUN adduser -D -u 10001 app

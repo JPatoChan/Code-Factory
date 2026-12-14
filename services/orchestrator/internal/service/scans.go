@@ -19,7 +19,15 @@ import (
 var (
 	ErrRepositoryNotAuthorized = errors.New("repository is not authorized for scanning")
 	ErrScanNotQueued           = errors.New("scan is not in a queued state")
+	ErrUnsupportedScanner      = errors.New("unsupported scanner")
 )
+
+// supportedScanners is the allow-list of scanner names that can be requested.
+var supportedScanners = map[string]bool{
+	"semgrep":  true,
+	"trivy":    true,
+	"gitleaks": true,
+}
 
 const auditActor = "orchestrator"
 
@@ -73,12 +81,22 @@ func (s *ScanService) InitiateScan(ctx context.Context, repositoryID int64, scan
 		return nil, ErrRepositoryNotAuthorized
 	}
 
+	// Validate the requested scanners and resolve defaults at initiation time
+	// so the selection is persisted and survives service restarts.
+	for _, name := range scannerNames {
+		if !supportedScanners[name] {
+			return nil, fmt.Errorf("%w: %s", ErrUnsupportedScanner, name)
+		}
+	}
+	scannerNames = determineScanners(scannerNames)
+
 	// Create scan execution record
 	scanExecution := &domain.ScanExecution{
 		RepositoryID: repositoryID,
 		ScanType:     scanType,
 		TriggeredBy:  triggeredBy,
 		Status:       "queued",
+		Scanners:     scannerNames,
 	}
 
 	scanID, err := s.store.CreateScanExecution(ctx, scanExecution)
@@ -131,11 +149,13 @@ func (s *ScanService) PrepareExecution(ctx context.Context, scanExecutionID int6
 	return scan, nil
 }
 
-// ExecuteScan runs the actual scanning against a repository. PrepareExecution
-// must have succeeded for this scan before calling it.
-func (s *ScanService) ExecuteScan(ctx context.Context, scan *domain.ScanExecution, scannerNames []string) error {
+// ExecuteScan runs the actual scanning against a repository using the scan's
+// persisted scanner selection. PrepareExecution must have succeeded for this
+// scan before calling it.
+func (s *ScanService) ExecuteScan(ctx context.Context, scan *domain.ScanExecution) error {
 	scanExecutionID := scan.ID
 	repositoryID := scan.RepositoryID
+	scannerNames := determineScanners(scan.Scanners)
 
 	repo, err := s.store.GetRepository(ctx, repositoryID)
 	if err != nil {
@@ -170,8 +190,6 @@ func (s *ScanService) ExecuteScan(ctx context.Context, scan *domain.ScanExecutio
 	// Execute scanners
 	var totalFindings int
 	var scanErrors []string
-
-	scannerNames = determineScanners(scannerNames)
 
 	for _, scannerName := range scannerNames {
 		s.log.InfoContext(ctx, "executing scanner", "scan_id", scanExecutionID, "scanner", scannerName)

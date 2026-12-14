@@ -61,7 +61,7 @@ func run() error {
 
 	srv := &http.Server{
 		Addr:              cfg.Addr,
-		Handler:           api.New(log, []platform.Checker{pg, rd}, []platform.Checker{remediation}, cfg.ProbeTimeout, store),
+		Handler:           api.New(log, []platform.Checker{pg, rd}, []platform.Checker{remediation}, cfg.ProbeTimeout, store, cfg.APIKey),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	errc := make(chan error, 1)

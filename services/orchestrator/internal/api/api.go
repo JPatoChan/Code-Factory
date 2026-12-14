@@ -3,11 +3,14 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -46,9 +49,10 @@ type Server struct {
 	store    repository.Store
 	repos    *service.RepositoriesService
 	scans    *service.ScanService
+	apiKey   string // never logged or exposed
 }
 
-func New(log *slog.Logger, required, optional []platform.Checker, timeout time.Duration, store repository.Store) http.Handler {
+func New(log *slog.Logger, required, optional []platform.Checker, timeout time.Duration, store repository.Store, apiKey string) http.Handler {
 	s := &Server{
 		log:      log,
 		required: required,
@@ -57,6 +61,7 @@ func New(log *slog.Logger, required, optional []platform.Checker, timeout time.D
 		store:    store,
 		repos:    service.NewRepositoriesService(log, store),
 		scans:    service.NewScanService(log, store),
+		apiKey:   apiKey,
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.health)
@@ -87,7 +92,30 @@ func New(log *slog.Logger, required, optional []platform.Checker, timeout time.D
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "resource not found")
 	})
-	return s.middleware(mux)
+	return s.middleware(s.authenticate(mux))
+}
+
+// authenticate guards all /api/ routes with a constant-time API key check.
+// Health probes (/healthz, /readyz) remain open. When no API key is
+// configured, protected routes fail securely by denying every request.
+func (s *Server) authenticate(next http.Handler) http.Handler {
+	configuredHash := sha256.Sum256([]byte(s.apiKey))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/api/") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if s.apiKey == "" {
+			writeError(w, http.StatusServiceUnavailable, "auth_not_configured", "API authentication is not configured")
+			return
+		}
+		providedHash := sha256.Sum256([]byte(r.Header.Get("X-API-Key")))
+		if subtle.ConstantTimeCompare(configuredHash[:], providedHash[:]) != 1 {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "invalid or missing API key")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 type depStatus struct {
@@ -360,6 +388,7 @@ type scanResponse struct {
 	ScanType      string     `json:"scan_type"`
 	TriggeredBy   string     `json:"triggered_by"`
 	Status        string     `json:"status"`
+	Scanners      []string   `json:"scanners,omitempty"`
 	FindingsCount int        `json:"findings_count"`
 	StartedAt     *time.Time `json:"started_at,omitempty"`
 	CompletedAt   *time.Time `json:"completed_at,omitempty"`
@@ -395,6 +424,7 @@ func toScanResponse(scan *domain.ScanExecution) scanResponse {
 		ScanType:      scan.ScanType,
 		TriggeredBy:   scan.TriggeredBy,
 		Status:        scan.Status,
+		Scanners:      scan.Scanners,
 		FindingsCount: scan.FindingsCount,
 		StartedAt:     scan.StartedAt,
 		CompletedAt:   scan.CompletedAt,
@@ -442,11 +472,14 @@ func (s *Server) initiateScan(w http.ResponseWriter, r *http.Request) {
 
 	scan, err := s.scans.InitiateScan(r.Context(), repoID, req.ScanType, req.TriggeredBy, req.Scanners)
 	if err != nil {
-		if errors.Is(err, service.ErrRepositoryNotAuthorized) {
+		switch {
+		case errors.Is(err, service.ErrRepositoryNotAuthorized):
 			writeError(w, http.StatusForbidden, "repository_not_authorized", "repository is not authorized for scanning")
-			return
+		case errors.Is(err, service.ErrUnsupportedScanner):
+			writeError(w, http.StatusBadRequest, "invalid_scanner", err.Error())
+		default:
+			writeError(w, http.StatusBadRequest, "scan_failed", err.Error())
 		}
-		writeError(w, http.StatusBadRequest, "scan_failed", err.Error())
 		return
 	}
 
@@ -561,7 +594,7 @@ func (s *Server) executeScan(w http.ResponseWriter, r *http.Request) {
 
 	// Execute the scan asynchronously
 	go func() {
-		if err := s.scans.ExecuteScan(context.Background(), scan, nil); err != nil {
+		if err := s.scans.ExecuteScan(context.Background(), scan); err != nil {
 			s.log.ErrorContext(context.Background(), "scan execution failed", "scan_id", scanID, "error", err)
 		}
 	}()

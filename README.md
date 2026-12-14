@@ -51,6 +51,8 @@ Review and investigate security findings through a searchable inventory with sev
 - Expandable finding details
 - Severity-based vulnerability classification
 - Scan execution and finding persistence models
+- API key authentication with constant-time credential comparison
+- Validated, persisted scanner selection per scan execution
 - Enforced repository authorization before scan initiation and execution
 - Duplicate scan execution prevention through atomic status transitions
 - Persistent audit event logging for scan lifecycle actions
@@ -134,6 +136,7 @@ Code-Factory/
 ```bash
 git clone https://github.com/JPatoChan/Code-Factory.git
 cd Code-Factory
+export ORCHESTRATOR_API_KEY="$(openssl rand -hex 32)"
 docker compose up -d --build
 ```
 
@@ -152,6 +155,16 @@ docker compose ps
 | Remediation service | http://localhost:8000 |
 
 When using GitHub Codespaces, forward port 3000 to access the web application.
+
+### Configuration
+
+| Variable | Required | Description |
+|---|---|---|
+| ORCHESTRATOR_API_KEY | Yes | API key protecting all `/api/` endpoints. Clients must send it in the `X-API-Key` header. The web container injects it server-side through the Nginx proxy, so it is never exposed to the browser. |
+| POSTGRES_PASSWORD | Yes | Database password used by Docker Compose. |
+| LOG_LEVEL | No | Orchestrator log level (default `INFO`). |
+
+If `ORCHESTRATOR_API_KEY` is not configured, the orchestrator fails securely: all API requests are rejected while health probes (`/healthz`, `/readyz`) remain available. The key is never logged.
 
 ## Demonstration Data
 
@@ -183,7 +196,7 @@ The seed script replaces existing records associated with the demonstration repo
 
 ## API Reference
 
-Selected implemented endpoints:
+All `/api/` endpoints require the `X-API-Key` header. Selected implemented endpoints:
 
 | Method | Endpoint | Description |
 |---|---|---|

@@ -36,6 +36,7 @@ type stubStore struct {
 	transitionOK bool
 	audits       []*domain.AuditEvent
 	events       []*domain.AuditEvent
+	createdScan  *domain.ScanExecution
 }
 
 func (s *stubStore) GetRepository(context.Context, int64) (*domain.Repository, error) {
@@ -49,7 +50,10 @@ func (s *stubStore) GetScanExecution(context.Context, int64) (*domain.ScanExecut
 	return s.scan, nil
 }
 
-func (s *stubStore) CreateScanExecution(context.Context, *domain.ScanExecution) (int64, error) {
+func (s *stubStore) CreateScanExecution(_ context.Context, se *domain.ScanExecution) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.createdScan = se
 	return 1, nil
 }
 
@@ -82,6 +86,8 @@ func (s *stubStore) auditTypes() []string {
 	return types
 }
 
+const testAPIKey = "test-key"
+
 func do(t *testing.T, h http.Handler, method, path string) (*httptest.ResponseRecorder, map[string]any) {
 	t.Helper()
 	return doBody(t, h, method, path, "")
@@ -89,12 +95,21 @@ func do(t *testing.T, h http.Handler, method, path string) (*httptest.ResponseRe
 
 func doBody(t *testing.T, h http.Handler, method, path, body string) (*httptest.ResponseRecorder, map[string]any) {
 	t.Helper()
+	return doAuth(t, h, method, path, body, testAPIKey)
+}
+
+func doAuth(t *testing.T, h http.Handler, method, path, body, apiKey string) (*httptest.ResponseRecorder, map[string]any) {
+	t.Helper()
 	var r io.Reader
 	if body != "" {
 		r = strings.NewReader(body)
 	}
+	req := httptest.NewRequest(method, path, r)
+	if apiKey != "" {
+		req.Header.Set("X-API-Key", apiKey)
+	}
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(method, path, r))
+	h.ServeHTTP(rec, req)
 	var parsed map[string]any
 	if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
 		t.Fatalf("invalid json: %v", err)
@@ -107,7 +122,11 @@ func handler(req, opt []platform.Checker) http.Handler {
 }
 
 func handlerWithStore(req, opt []platform.Checker, store repository.Store) http.Handler {
-	return New(slog.New(slog.NewTextHandler(io.Discard, nil)), req, opt, time.Second, store)
+	return handlerWithKey(req, opt, store, testAPIKey)
+}
+
+func handlerWithKey(req, opt []platform.Checker, store repository.Store, apiKey string) http.Handler {
+	return New(slog.New(slog.NewTextHandler(io.Discard, nil)), req, opt, time.Second, store, apiKey)
 }
 
 func TestHealth(t *testing.T) {
@@ -156,6 +175,71 @@ func contains(s, sub string) bool {
 }
 
 const scanBody = `{"scan_type":"full","triggered_by":"manual"}`
+
+func TestAuthMissingOrWrongKey(t *testing.T) {
+	h := handler(nil, nil)
+	rec, body := doAuth(t, h, "GET", "/api/v1/status", "", "")
+	if rec.Code != http.StatusUnauthorized || body["error"].(map[string]any)["code"] != "unauthorized" {
+		t.Fatalf("want 401 unauthorized without key, got %d %v", rec.Code, body)
+	}
+	rec, _ = doAuth(t, h, "GET", "/api/v1/status", "", "wrong-key")
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("want 401 with wrong key, got %d", rec.Code)
+	}
+}
+
+func TestAuthHealthProbesOpen(t *testing.T) {
+	h := handler(nil, nil)
+	for _, path := range []string{"/healthz", "/readyz"} {
+		rec, _ := doAuth(t, h, "GET", path, "", "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("want 200 for %s without key, got %d", path, rec.Code)
+		}
+	}
+}
+
+func TestAuthFailsSecurelyWhenUnconfigured(t *testing.T) {
+	h := handlerWithKey(nil, nil, &stubStore{}, "")
+	rec, body := doAuth(t, h, "GET", "/api/v1/status", "", "")
+	if rec.Code != http.StatusServiceUnavailable || body["error"].(map[string]any)["code"] != "auth_not_configured" {
+		t.Fatalf("want 503 auth_not_configured, got %d %v", rec.Code, body)
+	}
+	// Even an empty provided key must not match an empty configured key.
+	rec, _ = doAuth(t, h, "GET", "/api/v1/status", "", "anything")
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("want 503 regardless of provided key, got %d", rec.Code)
+	}
+}
+
+func TestInitiateScanInvalidScannerRejected(t *testing.T) {
+	store := &stubStore{repo: &domain.Repository{ID: 1, Authorized: true}}
+	h := handlerWithStore(nil, nil, store)
+	rec, body := doBody(t, h, "POST", "/api/v1/repositories/1/scans",
+		`{"scan_type":"full","triggered_by":"manual","scanners":["semgrep","bogus"]}`)
+	if rec.Code != http.StatusBadRequest || body["error"].(map[string]any)["code"] != "invalid_scanner" {
+		t.Fatalf("want 400 invalid_scanner, got %d %v", rec.Code, body)
+	}
+	if store.createdScan != nil {
+		t.Fatal("scan must not be created for invalid scanner selection")
+	}
+}
+
+func TestInitiateScanPersistsScannerSelection(t *testing.T) {
+	store := &stubStore{repo: &domain.Repository{ID: 1, Authorized: true}}
+	h := handlerWithStore(nil, nil, store)
+	rec, body := doBody(t, h, "POST", "/api/v1/repositories/1/scans",
+		`{"scan_type":"full","triggered_by":"manual","scanners":["gitleaks"]}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("want 202, got %d %v", rec.Code, body)
+	}
+	if store.createdScan == nil || len(store.createdScan.Scanners) != 1 || store.createdScan.Scanners[0] != "gitleaks" {
+		t.Fatalf("scanner selection not persisted: %+v", store.createdScan)
+	}
+	scanners := body["data"].(map[string]any)["scanners"].([]any)
+	if len(scanners) != 1 || scanners[0] != "gitleaks" {
+		t.Fatalf("scanner selection not returned: %v", scanners)
+	}
+}
 
 func TestInitiateScanUnauthorizedRepository(t *testing.T) {
 	store := &stubStore{repo: &domain.Repository{ID: 1, Authorized: false}}

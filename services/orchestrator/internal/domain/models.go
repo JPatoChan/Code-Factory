@@ -34,6 +34,7 @@ type ScanExecution struct {
 	Status         string // queued, running, completed, failed, cancelled
 	FindingsCount  int
 	ErrorMessage   *string
+	Scanners       []string // requested scanners, persisted across restarts
 }
 
 // Finding represents a detected security issue.

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -134,13 +135,24 @@ func (ps *PostgresStore) DeleteRepository(ctx context.Context, id int64) error {
 }
 
 // CreateScanExecution creates a new scan execution record.
+// scanner list persistence helpers (comma-separated TEXT column).
+func joinScanners(s []string) string { return strings.Join(s, ",") }
+
+func splitScanners(s string) []string {
+	if s == "" {
+		return nil
+	}
+	return strings.Split(s, ",")
+}
+
+// CreateScanExecution creates a scan execution record.
 func (ps *PostgresStore) CreateScanExecution(ctx context.Context, se *domain.ScanExecution) (int64, error) {
 	var id int64
 	err := ps.db.QueryRow(ctx, `
-		INSERT INTO scan_executions (repository_id, scan_type, triggered_by, status)
-		VALUES ($1, $2, $3, $4)
+		INSERT INTO scan_executions (repository_id, scan_type, triggered_by, status, scanners)
+		VALUES ($1, $2, $3, $4, $5)
 		RETURNING id
-	`, se.RepositoryID, se.ScanType, se.TriggeredBy, se.Status).Scan(&id)
+	`, se.RepositoryID, se.ScanType, se.TriggeredBy, se.Status, joinScanners(se.Scanners)).Scan(&id)
 
 	return id, err
 }
@@ -148,17 +160,19 @@ func (ps *PostgresStore) CreateScanExecution(ctx context.Context, se *domain.Sca
 // GetScanExecution retrieves a scan execution by ID.
 func (ps *PostgresStore) GetScanExecution(ctx context.Context, id int64) (*domain.ScanExecution, error) {
 	se := &domain.ScanExecution{}
+	var scanners string
 	err := ps.db.QueryRow(ctx, `
-		SELECT id, created_at, updated_at, repository_id, scan_type, triggered_by, started_at, completed_at, status, findings_count, error_message
+		SELECT id, created_at, updated_at, repository_id, scan_type, triggered_by, started_at, completed_at, status, findings_count, error_message, scanners
 		FROM scan_executions WHERE id = $1
 	`, id).Scan(
-		&se.ID, &se.CreatedAt, &se.UpdatedAt, &se.RepositoryID, &se.ScanType, &se.TriggeredBy, &se.StartedAt, &se.CompletedAt, &se.Status, &se.FindingsCount, &se.ErrorMessage,
+		&se.ID, &se.CreatedAt, &se.UpdatedAt, &se.RepositoryID, &se.ScanType, &se.TriggeredBy, &se.StartedAt, &se.CompletedAt, &se.Status, &se.FindingsCount, &se.ErrorMessage, &scanners,
 	)
 
 	if err == pgx.ErrNoRows {
 		return nil, errors.New("scan execution not found")
 	}
 
+	se.Scanners = splitScanners(scanners)
 	return se, err
 }
 
@@ -177,11 +191,13 @@ func (ps *PostgresStore) ListScanExecutions(ctx context.Context, repositoryID in
 	var executions []*domain.ScanExecution
 	for rows.Next() {
 		se := &domain.ScanExecution{}
+		var scanners string
 		if err := rows.Scan(
-			&se.ID, &se.CreatedAt, &se.UpdatedAt, &se.RepositoryID, &se.ScanType, &se.TriggeredBy, &se.StartedAt, &se.CompletedAt, &se.Status, &se.FindingsCount, &se.ErrorMessage,
+			&se.ID, &se.CreatedAt, &se.UpdatedAt, &se.RepositoryID, &se.ScanType, &se.TriggeredBy, &se.StartedAt, &se.CompletedAt, &se.Status, &se.FindingsCount, &se.ErrorMessage, &scanners,
 		); err != nil {
 			return nil, fmt.Errorf("failed to scan execution: %w", err)
 		}
+		se.Scanners = splitScanners(scanners)
 		executions = append(executions, se)
 	}
 

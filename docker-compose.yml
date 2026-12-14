@@ -40,6 +40,7 @@ services:
       DATABASE_URL: postgres://${POSTGRES_USER:-codefactory}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-codefactory}?sslmode=disable
       REDIS_URL: redis://redis:6379/0
       REMEDIATION_URL: http://remediation:8000
+      ORCHESTRATOR_API_KEY: ${ORCHESTRATOR_API_KEY:?ORCHESTRATOR_API_KEY is required}
     ports: ["127.0.0.1:8080:8080"]
     depends_on:
       postgres: { condition: service_healthy }
@@ -53,6 +54,8 @@ services:
 
   web:
     build: ./web
+    environment:
+      ORCHESTRATOR_API_KEY: ${ORCHESTRATOR_API_KEY:?ORCHESTRATOR_API_KEY is required}
     ports: ["127.0.0.1:3000:80"]
     depends_on:
       orchestrator: { condition: service_healthy }
