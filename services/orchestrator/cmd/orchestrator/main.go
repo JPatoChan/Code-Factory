@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -12,9 +13,12 @@ import (
 
 	"github.com/pakoanalytics/codefactory/orchestrator/internal/api"
 	"github.com/pakoanalytics/codefactory/orchestrator/internal/config"
+	"github.com/pakoanalytics/codefactory/orchestrator/internal/crypto"
 	"github.com/pakoanalytics/codefactory/orchestrator/internal/migrations"
 	"github.com/pakoanalytics/codefactory/orchestrator/internal/platform"
+	"github.com/pakoanalytics/codefactory/orchestrator/internal/remediation"
 	"github.com/pakoanalytics/codefactory/orchestrator/internal/repository"
+	"github.com/pakoanalytics/codefactory/orchestrator/internal/service"
 )
 
 func main() {
@@ -48,12 +52,35 @@ func run() error {
 	// Create repository store for API
 	store := repository.NewPostgresStore(pg.Pool)
 
+	cipher, err := crypto.New(cfg.CredentialKey)
+	if err != nil {
+		return fmt.Errorf("CREDENTIAL_ENCRYPTION_KEY: %w", err)
+	}
+	if err := service.MigrateCredentials(ctx, log, store, cipher); err != nil {
+		return err
+	}
+
+	var provider remediation.Provider = remediation.Mock{}
+	if cfg.RemediationProvider == "openai" {
+		provider = &remediation.OpenAI{BaseURL: cfg.RemediationLLMURL, APIKey: cfg.RemediationLLMKey, ModelID: cfg.RemediationLLMModel}
+	}
+	log.Info("remediation provider configured", "provider", provider.Name(), "model", provider.Model())
+
+	// Backfill heuristic risk scores for findings persisted before scoring
+	// existed (idempotent; recomputes only rows whose score changed).
+	if err := service.BackfillRiskScores(ctx, log, store); err != nil {
+		return err
+	}
+	if err := service.BackfillFindingGroups(ctx, log, store); err != nil {
+		return err
+	}
+
 	rd, err := platform.NewRedis(cfg.RedisURL)
 	if err != nil {
 		return err
 	}
 	defer rd.Close()
-	remediation := &platform.HTTPService{
+	remediationSvc := &platform.HTTPService{
 		ServiceName: "remediation",
 		URL:         cfg.RemediationURL + "/health/ready",
 		Client:      &http.Client{Timeout: cfg.ProbeTimeout},
@@ -61,7 +88,7 @@ func run() error {
 
 	srv := &http.Server{
 		Addr:              cfg.Addr,
-		Handler:           api.New(log, []platform.Checker{pg, rd}, []platform.Checker{remediation}, cfg.ProbeTimeout, store, cfg.APIKey),
+		Handler:           api.New(log, []platform.Checker{pg, rd}, []platform.Checker{remediationSvc}, cfg.ProbeTimeout, store, cfg.APIKey, api.Options{Cipher: cipher, Provider: provider}),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	errc := make(chan error, 1)

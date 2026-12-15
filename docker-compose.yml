@@ -41,6 +41,18 @@ services:
       REDIS_URL: redis://redis:6379/0
       REMEDIATION_URL: http://remediation:8000
       ORCHESTRATOR_API_KEY: ${ORCHESTRATOR_API_KEY:?ORCHESTRATOR_API_KEY is required}
+      # Optional fallback credential for cloning private GitHub repositories
+      # inside the scanning container. Injected via environment only; never
+      # written to the image, the clone URL, or logs.
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      # AES-256 key (32 bytes, hex or base64) for encrypting repository
+      # credentials at rest. Generate with: openssl rand -hex 32
+      CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY:-}
+      # LLM-assisted remediation: "mock" (deterministic, offline) or "openai"
+      REMEDIATION_PROVIDER: ${REMEDIATION_PROVIDER:-mock}
+      REMEDIATION_LLM_URL: ${REMEDIATION_LLM_URL:-}
+      REMEDIATION_LLM_API_KEY: ${REMEDIATION_LLM_API_KEY:-}
+      REMEDIATION_LLM_MODEL: ${REMEDIATION_LLM_MODEL:-gpt-4o-mini}
     ports: ["127.0.0.1:8080:8080"]
     depends_on:
       postgres: { condition: service_healthy }

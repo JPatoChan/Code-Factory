@@ -21,9 +21,9 @@ export const NAV_ITEMS: NavItem[] = [
   },
   {
     path: "/jobs",
-    label: "Remediation Jobs",
-    title: "Remediation Jobs",
-    description: "Fix generation and isolated validation runs.",
+    label: "Remediation",
+    title: "Remediation",
+    description: "LLM-assisted fix proposals awaiting human review.",
   },
   {
     path: "/pull-requests",

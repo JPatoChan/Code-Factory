@@ -21,6 +21,9 @@ type Store interface {
 	GetScanExecution(ctx context.Context, id int64) (*domain.ScanExecution, error)
 	ListScanExecutions(ctx context.Context, repositoryID int64) ([]*domain.ScanExecution, error)
 	UpdateScanExecutionStatus(ctx context.Context, id int64, status string, errorMsg *string) error
+	// UpdateScanExecutionResult records the terminal status together with the
+	// number of findings persisted for the scan.
+	UpdateScanExecutionResult(ctx context.Context, id int64, status string, findingsCount int, errorMsg *string) error
 	// TransitionScanExecutionStatus atomically moves a scan from one status to
 	// another, returning false when the scan was not in the expected status.
 	TransitionScanExecutionStatus(ctx context.Context, id int64, fromStatus, toStatus string) (bool, error)
@@ -35,6 +38,17 @@ type Store interface {
 	FindingsByStatus(ctx context.Context, repositoryID int64, status string) ([]*domain.Finding, error)
 	UpdateFinding(ctx context.Context, f *domain.Finding) error
 	UpdateFindingStatus(ctx context.Context, id int64, status string) error
+
+	// Finding Groups (deduplication)
+	UpsertFindingGroup(ctx context.Context, g *domain.FindingGroup) (int64, error)
+	AssignFindingGroup(ctx context.Context, groupID int64, findingIDs []int64) error
+	ListFindingGroups(ctx context.Context, repositoryID int64) ([]*domain.FindingGroup, error)
+
+	// Remediation Proposals
+	CreateRemediationProposal(ctx context.Context, p *domain.RemediationProposal) (int64, error)
+	GetRemediationProposal(ctx context.Context, id int64) (*domain.RemediationProposal, error)
+	ListRemediationProposals(ctx context.Context, filters map[string]interface{}) ([]*domain.RemediationProposal, error)
+	UpdateRemediationProposalDecision(ctx context.Context, id int64, status, decidedBy string, reason *string) error
 
 	// Remediation Jobs
 	CreateRemediationJob(ctx context.Context, rj *domain.RemediationJob) (int64, error)

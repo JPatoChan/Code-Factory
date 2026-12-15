@@ -109,13 +109,14 @@ func (s *Semgrep) Scan(ctx context.Context, repoPath string) ([]Finding, error) 
 			endLine = result.Start.Line
 		}
 		
+		path := RelPath(repoPath, result.Path)
 		finding := Finding{
-			ExternalID:        fmt.Sprintf("semgrep_%s_%s_%d", result.CheckID, result.Path, result.Start.Line),
+			ExternalID:        fmt.Sprintf("semgrep_%s_%s_%d", result.CheckID, path, result.Start.Line),
 			Severity:          severity,
 			Category:          "code-quality",
 			RuleID:            result.CheckID,
 			RuleName:          result.CheckID,
-			FilePath:          result.Path,
+			FilePath:          path,
 			StartLine:         result.Start.Line,
 			EndLine:           &endLine,
 			Description:       result.Extra.Message,

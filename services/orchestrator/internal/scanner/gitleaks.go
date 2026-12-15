@@ -76,13 +76,14 @@ func (g *GitLeaks) Scan(ctx context.Context, repoPath string) ([]Finding, error)
 
 	for _, match := range matches {
 		// Never include the actual secret in finding data
+		path := RelPath(repoPath, match.File)
 		finding := Finding{
-			ExternalID:        fmt.Sprintf("gitleaks_%s_%s_%d", match.RuleID, match.File, match.StartLine),
+			ExternalID:        fmt.Sprintf("gitleaks_%s_%s_%d", match.RuleID, path, match.StartLine),
 			Severity:          "critical",
 			Category:          "secret",
 			RuleID:            match.RuleID,
 			RuleName:          match.Description,
-			FilePath:          match.File,
+			FilePath:          path,
 			StartLine:         match.StartLine,
 			EndLine:           &match.EndLine,
 			Description:       "Potential secret exposure detected",

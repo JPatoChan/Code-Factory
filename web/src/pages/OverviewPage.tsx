@@ -24,13 +24,25 @@ const columns: Column<Dependency>[] = [
   },
 ];
 
+interface RepositoryRisk {
+  repository_id: number;
+  name: string;
+  risk_score: number | null;
+  unique_findings: number;
+}
+
 interface DashboardMetrics {
   repositories: number;
   total_findings: number;
+  open_findings?: number;
+  remediated_findings?: number;
+  unique_findings?: number;
   findings_critical: number;
   findings_high: number;
   findings_medium: number;
   findings_low: number;
+  repository_risk?: RepositoryRisk[];
+  highest_repo_risk?: number;
   demo_data_indicator: string;
   demo_data_description: string;
 }
@@ -121,8 +133,17 @@ export function OverviewPage() {
                 <div style={{ fontSize: "1.5rem", fontWeight: "600" }}>{metrics.repositories}</div>
               </div>
               <div style={{ padding: "1rem", backgroundColor: "#202e38", borderRadius: "6px", border: "1px solid rgba(255,255,255,0.08)" }}>
+                <div style={{ fontSize: "0.875rem", color: "#a8b5c2", marginBottom: "0.5rem" }}>Unique Findings</div>
+                <div style={{ fontSize: "1.5rem", fontWeight: "600" }}>{metrics.unique_findings ?? "—"}</div>
+              </div>
+              <div style={{ padding: "1rem", backgroundColor: "#202e38", borderRadius: "6px", border: "1px solid rgba(255,255,255,0.08)" }}>
                 <div style={{ fontSize: "0.875rem", color: "#a8b5c2", marginBottom: "0.5rem" }}>Total Findings</div>
                 <div style={{ fontSize: "1.5rem", fontWeight: "600" }}>{metrics.total_findings}</div>
+                {metrics.open_findings !== undefined && (
+                  <div style={{ fontSize: "0.75rem", color: "#a8b5c2" }}>
+                    {metrics.open_findings} open · {metrics.remediated_findings ?? 0} remediated
+                  </div>
+                )}
               </div>
               <div style={{ padding: "1rem", backgroundColor: "#352127", borderRadius: "6px", border: "1px solid rgba(255,255,255,0.08)" }}>
                 <div style={{ fontSize: "0.875rem", color: "#fca5a5", marginBottom: "0.5rem" }}>Critical</div>
@@ -141,6 +162,33 @@ export function OverviewPage() {
                 <div style={{ fontSize: "1.5rem", fontWeight: "600", color: "#4ade80" }}>{metrics.findings_low}</div>
               </div>
             </div>
+            <Card title="Repository risk">
+              <p style={{ fontSize: "0.8rem", color: "#a8b5c2" }}>
+                Heuristic risk scores (0–100) weighting severity, category, CVSS, and credential
+                exposure — distinct from standardized CVSS.
+              </p>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: "1rem" }}>
+                {(metrics.repository_risk ?? []).map((r) => (
+                  <div key={r.repository_id} style={{ padding: "1rem", backgroundColor: "#202e38", borderRadius: "6px", border: "1px solid rgba(255,255,255,0.08)" }}>
+                    <div style={{ fontSize: "0.875rem", color: "#a8b5c2", marginBottom: "0.5rem" }}>{r.name}</div>
+                    {r.risk_score == null ? (
+                      <div style={{ fontSize: "1rem", fontWeight: "600", color: "#64748b" }}>Unassessed</div>
+                    ) : (
+                      <div style={{
+                        fontSize: "1.5rem",
+                        fontWeight: "600",
+                        color: r.risk_score >= 80 ? "#f87171" : r.risk_score >= 50 ? "#facc15" : "#4ade80",
+                      }}>
+                        {r.risk_score}
+                      </div>
+                    )}
+                    <div style={{ fontSize: "0.75rem", color: "#a8b5c2" }}>
+                      {r.unique_findings} unique finding{r.unique_findings === 1 ? "" : "s"}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </Card>
           </>
         )}
       </Card>

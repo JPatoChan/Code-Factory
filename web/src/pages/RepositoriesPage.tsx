@@ -8,6 +8,8 @@ interface Repository {
   owner: string;
   name: string;
   authorized: boolean;
+  has_token?: boolean;
+  default_branch?: string;
   status: string;
   created_at: string;
   updated_at: string;
@@ -25,27 +27,67 @@ export function RepositoriesPage() {
   const [showForm, setShowForm] = useState(false);
   const [formData, setFormData] = useState({ url: "", authorized: false });
   const [submitting, setSubmitting] = useState(false);
+  const [editingId, setEditingId] = useState<number | null>(null);
+  const [editData, setEditData] = useState({ authorized: false, default_branch: "", auth_token: "" });
+
+  const [reload, setReload] = useState(0);
+  const fetchRepositories = () => setReload((n) => n + 1);
 
   useEffect(() => {
-    fetchRepositories();
-  }, []);
-
-  const fetchRepositories = async () => {
-    try {
-      setLoading(true);
-      setError(null);
-      const response = await fetch("/api/v1/repositories");
-      const result: ApiResponse<Repository[]> = await response.json();
-
-      if (!response.ok || result.error) {
-        throw new Error(result.error?.message || "Failed to fetch repositories");
+    let active = true;
+    async function load() {
+      try {
+        const response = await fetch("/api/v1/repositories");
+        const result: ApiResponse<Repository[]> = await response.json();
+        if (!response.ok || result.error) {
+          throw new Error(result.error?.message || "Failed to fetch repositories");
+        }
+        if (active) {
+          setRepositories(result.data || []);
+          setError(null);
+        }
+      } catch (err) {
+        if (active) setError(err instanceof Error ? err.message : "Failed to fetch repositories");
+      } finally {
+        if (active) setLoading(false);
       }
+    }
+    void load();
+    return () => { active = false; };
+  }, [reload]);
 
-      setRepositories(result.data || []);
+
+  const startEdit = (repo: Repository) => {
+    setEditingId(repo.id);
+    setEditData({ authorized: repo.authorized, default_branch: repo.default_branch ?? "main", auth_token: "" });
+  };
+
+  const handleUpdate = async (e: React.FormEvent<HTMLFormElement>, id: number) => {
+    e.preventDefault();
+    try {
+      setSubmitting(true);
+      setError(null);
+      const payload: Record<string, unknown> = {
+        authorized: editData.authorized,
+        default_branch: editData.default_branch,
+      };
+      if (editData.auth_token) payload.auth_token = editData.auth_token;
+      const response = await fetch(`/api/v1/repositories/${id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const result: ApiResponse<Repository> = await response.json();
+      if (!response.ok || result.error) {
+        throw new Error(result.error?.message || "Failed to update repository");
+      }
+      setEditingId(null);
+      setEditData({ authorized: false, default_branch: "", auth_token: "" });
+      fetchRepositories();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to fetch repositories");
+      setError(err instanceof Error ? err.message : "Failed to update repository");
     } finally {
-      setLoading(false);
+      setSubmitting(false);
     }
   };
 
@@ -77,7 +119,7 @@ export function RepositoriesPage() {
 
       setFormData({ url: "", authorized: false });
       setShowForm(false);
-      await fetchRepositories();
+      fetchRepositories();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to register repository");
     } finally {
@@ -96,7 +138,7 @@ export function RepositoriesPage() {
         throw new Error("Failed to delete repository");
       }
 
-      await fetchRepositories();
+      fetchRepositories();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to delete repository");
     }
@@ -237,9 +279,60 @@ export function RepositoriesPage() {
                   </p>
                   <div style={{ fontSize: "0.75rem", color: "#999", display: "flex", flexDirection: "column", gap: "0.25rem" }}>
                     <p>Added {new Date(repo.created_at).toLocaleDateString()}</p>
+                    <p>
+                      Branch {repo.default_branch || "main"}
+                      {repo.has_token ? " · Private token configured" : ""}
+                    </p>
                   </div>
+                  {editingId === repo.id && (
+                    <form
+                      onSubmit={(e) => handleUpdate(e, repo.id)}
+                      aria-label={`Edit ${repo.owner}/${repo.name}`}
+                      style={{ marginTop: "0.75rem", display: "flex", flexDirection: "column", gap: "0.5rem" }}
+                    >
+                      <label style={{ display: "flex", alignItems: "center", gap: "0.5rem", fontSize: "0.875rem" }}>
+                        <input
+                          type="checkbox"
+                          checked={editData.authorized}
+                          onChange={(e) => setEditData({ ...editData, authorized: e.target.checked })}
+                          disabled={submitting}
+                        />
+                        Authorized for scanning
+                      </label>
+                      <input
+                        type="text"
+                        aria-label="Default branch"
+                        placeholder="Default branch"
+                        value={editData.default_branch}
+                        onChange={(e) => setEditData({ ...editData, default_branch: e.target.value })}
+                        disabled={submitting}
+                        style={{ padding: "0.4rem", border: "1px solid #ccc", borderRadius: "4px", fontFamily: "inherit" }}
+                      />
+                      <input
+                        type="password"
+                        aria-label="Access token"
+                        placeholder={repo.has_token ? "Replace access token (leave blank to keep)" : "Access token for private repository (optional)"}
+                        value={editData.auth_token}
+                        onChange={(e) => setEditData({ ...editData, auth_token: e.target.value })}
+                        disabled={submitting || !editData.authorized}
+                        autoComplete="off"
+                        style={{ padding: "0.4rem", border: "1px solid #ccc", borderRadius: "4px", fontFamily: "inherit" }}
+                      />
+                      <div style={{ display: "flex", gap: "0.5rem" }}>
+                        <Button type="submit" variant="primary" disabled={submitting}>
+                          {submitting ? "Saving..." : "Save"}
+                        </Button>
+                        <Button type="button" variant="secondary" onClick={() => setEditingId(null)} disabled={submitting}>
+                          Cancel
+                        </Button>
+                      </div>
+                    </form>
+                  )}
                 </div>
                 <div style={{ display: "flex", gap: "0.5rem" }}>
+                  <Button onClick={() => (editingId === repo.id ? setEditingId(null) : startEdit(repo))} variant="secondary" disabled={loading}>
+                    {editingId === repo.id ? "Close" : "Edit"}
+                  </Button>
                   <Button
                     onClick={() => handleDelete(repo.id)}
                     variant="secondary"

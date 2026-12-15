@@ -18,6 +18,16 @@ type Config struct {
 	RemediationURL string
 	ProbeTimeout   time.Duration
 	APIKey         string // never logged or exposed
+
+	// CredentialKey is the AES-256 key (hex or base64) used to encrypt
+	// repository credentials at rest. Never logged or exposed.
+	CredentialKey string
+
+	// Remediation provider settings. "mock" is deterministic and offline.
+	RemediationProvider string // mock | openai
+	RemediationLLMURL   string // OpenAI-compatible base URL
+	RemediationLLMKey   string // never logged or exposed
+	RemediationLLMModel string
 }
 
 // Load reads configuration from the process environment.
@@ -31,6 +41,12 @@ func load(get func(string) string) (Config, error) {
 		RemediationURL: or(get("REMEDIATION_URL"), "http://localhost:8000"),
 		ProbeTimeout:   2 * time.Second,
 		APIKey:         get("ORCHESTRATOR_API_KEY"),
+
+		CredentialKey:       get("CREDENTIAL_ENCRYPTION_KEY"),
+		RemediationProvider: or(strings.ToLower(get("REMEDIATION_PROVIDER")), "mock"),
+		RemediationLLMURL:   get("REMEDIATION_LLM_URL"),
+		RemediationLLMKey:   get("REMEDIATION_LLM_API_KEY"),
+		RemediationLLMModel: or(get("REMEDIATION_LLM_MODEL"), "gpt-4o-mini"),
 	}
 	if err := c.LogLevel.UnmarshalText([]byte(or(strings.ToUpper(get("LOG_LEVEL")), "INFO"))); err != nil {
 		return c, fmt.Errorf("invalid LOG_LEVEL: %w", err)
@@ -41,6 +57,15 @@ func load(get func(string) string) (Config, error) {
 	}
 	if c.RedisURL == "" {
 		errs = append(errs, errors.New("REDIS_URL is required"))
+	}
+	switch c.RemediationProvider {
+	case "mock":
+	case "openai":
+		if c.RemediationLLMURL == "" {
+			errs = append(errs, errors.New("REMEDIATION_LLM_URL is required when REMEDIATION_PROVIDER=openai"))
+		}
+	default:
+		errs = append(errs, fmt.Errorf("unsupported REMEDIATION_PROVIDER %q", c.RemediationProvider))
 	}
 	return c, errors.Join(errs...)
 }

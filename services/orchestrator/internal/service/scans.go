@@ -1,15 +1,21 @@
 package service
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
+	"github.com/pakoanalytics/codefactory/orchestrator/internal/crypto"
 	"github.com/pakoanalytics/codefactory/orchestrator/internal/domain"
 	"github.com/pakoanalytics/codefactory/orchestrator/internal/repository"
 	"github.com/pakoanalytics/codefactory/orchestrator/internal/scanner"
@@ -33,15 +39,17 @@ const auditActor = "orchestrator"
 
 // ScanService orchestrates security scanning workflows.
 type ScanService struct {
-	log   *slog.Logger
-	store repository.Store
+	log    *slog.Logger
+	store  repository.Store
+	cipher *crypto.Cipher
 }
 
 // NewScanService creates a new ScanService instance.
-func NewScanService(log *slog.Logger, store repository.Store) *ScanService {
+func NewScanService(log *slog.Logger, store repository.Store, cipher *crypto.Cipher) *ScanService {
 	return &ScanService{
 		log:   log,
 		store: store,
+		cipher: cipher,
 	}
 }
 
@@ -181,7 +189,12 @@ func (s *ScanService) ExecuteScan(ctx context.Context, scan *domain.ScanExecutio
 
 	// Clone or prepare repository
 	repoPath := filepath.Join(workspaceDir, "repo")
-	if err := cloneRepository(ctx, repo.URL, repoPath); err != nil {
+	token, err := cloneToken(repo, s.cipher)
+	if err != nil {
+		s.updateScanFailure(ctx, scanExecutionID, repositoryID, "stored repository credential could not be decrypted")
+		return err
+	}
+	if err := cloneRepository(ctx, repo.URL, repoPath, token); err != nil {
 		errorMsg := fmt.Sprintf("failed to prepare repository: %v", err)
 		s.updateScanFailure(ctx, scanExecutionID, repositoryID, errorMsg)
 		return err
@@ -219,13 +232,14 @@ func (s *ScanService) ExecuteScan(ctx context.Context, scan *domain.ScanExecutio
 		s.log.InfoContext(ctx, "scanner completed", "scan_id", scanExecutionID, "scanner", scannerName, "findings_count", len(result.Findings), "duration", result.Duration)
 
 		// Persist findings
-		if _, err := scanner.PersistFindings(ctx, result.Findings, scanExecutionID, repositoryID, scannerName, s.store); err != nil {
+		persisted, err := scanner.PersistFindings(ctx, result.Findings, scanExecutionID, repositoryID, scannerName, s.store)
+		if err != nil {
 			s.log.ErrorContext(ctx, "failed to persist findings", "scan_id", scanExecutionID, "scanner", scannerName, "error", err)
 			scanErrors = append(scanErrors, fmt.Sprintf("%s findings persistence: %v", scannerName, err))
 			continue
 		}
 
-		totalFindings += len(result.Findings)
+		totalFindings += len(persisted)
 	}
 
 	// Update scan status
@@ -246,8 +260,13 @@ func (s *ScanService) ExecuteScan(ctx context.Context, scan *domain.ScanExecutio
 	scan.ErrorMessage = errorMsg
 	scan.UpdatedAt = endTime
 
-	if err := s.store.UpdateScanExecutionStatus(ctx, scanExecutionID, status, errorMsg); err != nil {
+	if err := s.store.UpdateScanExecutionResult(ctx, scanExecutionID, status, totalFindings, errorMsg); err != nil {
 		s.log.ErrorContext(ctx, "failed to update final scan status", "scan_id", scanExecutionID, "error", err)
+	}
+
+	// Recompute deduplication groups from the full finding set.
+	if err := GroupFindings(ctx, s.store, repositoryID); err != nil {
+		s.log.ErrorContext(ctx, "failed to group findings", "scan_id", scanExecutionID, "error", err)
 	}
 
 	if status == "completed" {
@@ -280,14 +299,81 @@ func determineScanners(requested []string) []string {
 	return []string{"semgrep", "trivy"}
 }
 
+// cloneToken returns the credential used to clone a repository: the
+// repository's own authorization token, falling back to the platform-wide
+// GITHUB_TOKEN. Only authorized repositories may use credentials.
+func cloneToken(repo *domain.Repository, c *crypto.Cipher) (string, error) {
+	if !repo.Authorized {
+		return "", nil
+	}
+	if repo.AuthorizationToken != "" {
+		return c.Decrypt(repo.AuthorizationToken)
+	}
+	return os.Getenv("GITHUB_TOKEN"), nil
+}
+
+// PrepareWorkspace materializes a repository checkout for read-only analysis
+// (used by remediation). The caller must invoke the returned cleanup.
+func (s *ScanService) PrepareWorkspace(ctx context.Context, repo *domain.Repository) (string, func(), error) {
+	dir, err := os.MkdirTemp("", fmt.Sprintf("remediation_%d_", repo.ID))
+	if err != nil {
+		return "", nil, err
+	}
+	cleanup := func() { _ = os.RemoveAll(dir) }
+	token, err := cloneToken(repo, s.cipher)
+	if err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	repoPath := filepath.Join(dir, "repo")
+	if err := cloneRepository(ctx, repo.URL, repoPath, token); err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	return repoPath, cleanup, nil
+}
+
+// gitAuthEnv builds the environment for an authenticated git invocation.
+// The token is passed as an HTTP extra header through git's environment
+// configuration so it never appears in the URL, argv, logs, or the clone's
+// .git/config, and scoped to the repository host only.
+func gitAuthEnv(repoURL, token string) []string {
+	env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	if token == "" {
+		return env
+	}
+	u, err := url.Parse(repoURL)
+	if err != nil || u.Host == "" || u.Scheme != "https" {
+		return env
+	}
+	// Preserve any GIT_CONFIG_* entries already present in the environment.
+	idx := 0
+	if n, err := strconv.Atoi(os.Getenv("GIT_CONFIG_COUNT")); err == nil && n > 0 {
+		idx = n
+	}
+	basic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
+	return append(env,
+		fmt.Sprintf("GIT_CONFIG_COUNT=%d", idx+1),
+		fmt.Sprintf("GIT_CONFIG_KEY_%d=http.%s://%s/.extraheader", idx, u.Scheme, u.Host),
+		fmt.Sprintf("GIT_CONFIG_VALUE_%d=AUTHORIZATION: basic %s", idx, basic),
+	)
+}
+
 // cloneRepository clones a repository to a local path.
-func cloneRepository(ctx context.Context, repoURL, destPath string) error {
-	cmd := exec.CommandContext(ctx, "git", "clone", repoURL, destPath)
+func cloneRepository(ctx context.Context, repoURL, destPath, token string) error {
+	// Local repository paths are copied rather than cloned.
+	if info, err := os.Stat(repoURL); err == nil && info.IsDir() {
+		return copyDir(repoURL, destPath)
+	}
+
+	cmd := exec.CommandContext(ctx, "git", "clone", "--depth", "1", repoURL, destPath)
+	cmd.Env = gitAuthEnv(repoURL, token)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		// Fallback for local repository paths
-		if _, err := os.Stat(repoURL); err == nil {
-			// Copy local directory
-			return copyDir(repoURL, destPath)
+		msg := strings.TrimSpace(stderr.String())
+		if strings.Contains(msg, "Authentication failed") || strings.Contains(msg, "could not read Username") || strings.Contains(msg, "Repository not found") {
+			return fmt.Errorf("failed to clone repository: authentication required or repository not accessible (set a repository token or GITHUB_TOKEN)")
 		}
 		return fmt.Errorf("failed to clone repository: %w", err)
 	}

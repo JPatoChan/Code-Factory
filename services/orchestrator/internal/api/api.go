@@ -14,9 +14,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pakoanalytics/codefactory/orchestrator/internal/crypto"
 	"github.com/pakoanalytics/codefactory/orchestrator/internal/domain"
+	"github.com/pakoanalytics/codefactory/orchestrator/internal/remediation"
 	"github.com/pakoanalytics/codefactory/orchestrator/internal/platform"
 	"github.com/pakoanalytics/codefactory/orchestrator/internal/repository"
+	"github.com/pakoanalytics/codefactory/orchestrator/internal/risk"
 	"github.com/pakoanalytics/codefactory/orchestrator/internal/service"
 )
 
@@ -49,18 +52,32 @@ type Server struct {
 	store    repository.Store
 	repos    *service.RepositoriesService
 	scans    *service.ScanService
+	fixes    *service.RemediationService
 	apiKey   string // never logged or exposed
 }
 
-func New(log *slog.Logger, required, optional []platform.Checker, timeout time.Duration, store repository.Store, apiKey string) http.Handler {
+// Options carries optional collaborators for the API server.
+type Options struct {
+	Cipher    *crypto.Cipher       // credential encryption; nil disables storing new tokens
+	Provider  remediation.Provider // nil disables proposal generation
+	Workspace service.Workspace    // override repository checkout (tests)
+}
+
+func New(log *slog.Logger, required, optional []platform.Checker, timeout time.Duration, store repository.Store, apiKey string, opts Options) http.Handler {
+	scans := service.NewScanService(log, store, opts.Cipher)
+	ws := opts.Workspace
+	if ws == nil {
+		ws = scans.PrepareWorkspace
+	}
 	s := &Server{
 		log:      log,
 		required: required,
 		optional: optional,
 		timeout:  timeout,
 		store:    store,
-		repos:    service.NewRepositoriesService(log, store),
-		scans:    service.NewScanService(log, store),
+		repos:    service.NewRepositoriesService(log, store, opts.Cipher),
+		scans:    scans,
+		fixes:    service.NewRemediationService(log, store, opts.Provider, ws),
 		apiKey:   apiKey,
 	}
 	mux := http.NewServeMux()
@@ -88,6 +105,13 @@ func New(log *slog.Logger, required, optional []platform.Checker, timeout time.D
 
 	// Audit endpoints (read-only)
 	mux.HandleFunc("GET /api/v1/audit-events", s.listAuditEvents)
+
+	// Remediation proposals (human-reviewed; never applied here)
+	mux.HandleFunc("POST /api/v1/findings/{id}/remediation-proposals", s.generateProposal)
+	mux.HandleFunc("GET /api/v1/remediation-proposals", s.listProposals)
+	mux.HandleFunc("GET /api/v1/remediation-proposals/{id}", s.getProposal)
+	mux.HandleFunc("POST /api/v1/remediation-proposals/{id}/approve", s.approveProposal)
+	mux.HandleFunc("POST /api/v1/remediation-proposals/{id}/reject", s.rejectProposal)
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "resource not found")
@@ -190,13 +214,33 @@ func (s *Server) dashboardMetrics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var criticalCount, highCount, mediumCount, lowCount int
+	var criticalCount, highCount, mediumCount, lowCount, infoCount, uniqueTotal int
+	var totalPersisted, openCount, remediatedCount, ignoredCount int
+	type repoRisk struct {
+		RepositoryID   int64  `json:"repository_id"`
+		Name           string `json:"name"`
+		RiskScore      *int   `json:"risk_score"` // null when unassessed
+		UniqueFindings int    `json:"unique_findings"`
+	}
+	repoRisks := make([]repoRisk, 0, len(repos))
+	highestRepoRisk := 0
 	for _, repo := range repos {
 		findings, err := s.store.ListFindings(ctx, repo.ID)
 		if err != nil {
 			continue
 		}
+		totalPersisted += len(findings)
 		for _, f := range findings {
+			switch f.Status {
+			case "remediated":
+				remediatedCount++
+				continue
+			case "ignored", "suppressed", "false_positive":
+				ignoredCount++
+				continue
+			}
+			// Severity breakdown reflects actionable (open) findings only.
+			openCount++
 			switch f.Severity {
 			case "critical":
 				criticalCount++
@@ -206,17 +250,48 @@ func (s *Server) dashboardMetrics(w http.ResponseWriter, r *http.Request) {
 				mediumCount++
 			case "low":
 				lowCount++
+			default:
+				infoCount++
 			}
 		}
+
+		// Risk from unique vulnerability groups to avoid duplicate weighting.
+		groups, err := s.store.ListFindingGroups(ctx, repo.ID)
+		if err != nil {
+			continue
+		}
+		uniqueTotal += len(groups)
+		scores := make([]int, 0, len(groups))
+		for _, g := range groups {
+			scores = append(scores, g.RiskScore)
+		}
+
+		// A repository with no completed scan is unassessed, not zero risk.
+		var scorePtr *int
+		if assessed := s.repoAssessed(ctx, repo.ID, len(findings)); assessed {
+			rScore := risk.RepositoryScore(scores)
+			scorePtr = &rScore
+			if rScore > highestRepoRisk {
+				highestRepoRisk = rScore
+			}
+		}
+		repoRisks = append(repoRisks, repoRisk{RepositoryID: repo.ID, Name: repo.Name, RiskScore: scorePtr, UniqueFindings: len(groups)})
 	}
 
 	writeJSON(w, http.StatusOK, envelope{Data: map[string]any{
 		"repositories":          len(repos),
-		"total_findings":        criticalCount + highCount + mediumCount + lowCount,
+		"total_findings":        totalPersisted,
+		"open_findings":         openCount,
+		"remediated_findings":   remediatedCount,
+		"ignored_findings":      ignoredCount,
+		"unique_findings":       uniqueTotal,
 		"findings_critical":     criticalCount,
 		"findings_high":         highCount,
 		"findings_medium":       mediumCount,
 		"findings_low":          lowCount,
+		"findings_info":         infoCount,
+		"repository_risk":       repoRisks,
+		"highest_repo_risk":     highestRepoRisk,
 		"demo_data_indicator":   "true",
 		"demo_data_description": "[DEMO] Database populated with synthetic security data for demonstration purposes",
 	}})
@@ -254,26 +329,30 @@ type repositoryRequest struct {
 }
 
 type repositoryResponse struct {
-	ID         int64  `json:"id"`
-	URL        string `json:"url"`
-	Owner      string `json:"owner"`
-	Name       string `json:"name"`
-	Authorized bool   `json:"authorized"`
-	Status     string `json:"status"`
-	CreatedAt  string `json:"created_at"`
-	UpdatedAt  string `json:"updated_at"`
+	ID            int64  `json:"id"`
+	URL           string `json:"url"`
+	Owner         string `json:"owner"`
+	Name          string `json:"name"`
+	Authorized    bool   `json:"authorized"`
+	HasToken      bool   `json:"has_token"`
+	DefaultBranch string `json:"default_branch"`
+	Status        string `json:"status"`
+	CreatedAt     string `json:"created_at"`
+	UpdatedAt     string `json:"updated_at"`
 }
 
 func toRepositoryResponse(r *domain.Repository) repositoryResponse {
 	return repositoryResponse{
-		ID:         r.ID,
-		URL:        r.URL,
-		Owner:      r.Owner,
-		Name:       r.Name,
-		Authorized: r.Authorized,
-		Status:     r.Status,
-		CreatedAt:  r.CreatedAt.Format(time.RFC3339),
-		UpdatedAt:  r.UpdatedAt.Format(time.RFC3339),
+		ID:            r.ID,
+		URL:           r.URL,
+		Owner:         r.Owner,
+		Name:          r.Name,
+		Authorized:    r.Authorized,
+		HasToken:      r.AuthorizationToken != "",
+		DefaultBranch: r.DefaultBranch,
+		Status:        r.Status,
+		CreatedAt:     r.CreatedAt.Format(time.RFC3339),
+		UpdatedAt:     r.UpdatedAt.Format(time.RFC3339),
 	}
 }
 
@@ -292,6 +371,10 @@ func (s *Server) registerRepository(w http.ResponseWriter, r *http.Request) {
 	})
 
 	if err != nil {
+		if errors.Is(err, service.ErrEncryptionUnavailable) {
+			writeError(w, http.StatusServiceUnavailable, "encryption_unavailable", err.Error())
+			return
+		}
 		writeError(w, http.StatusBadRequest, "registration_failed", err.Error())
 		return
 	}
@@ -334,6 +417,8 @@ func (s *Server) getRepository(w http.ResponseWriter, r *http.Request) {
 type updateRepositoryRequest struct {
 	DefaultBranch *string `json:"default_branch,omitempty"`
 	Status        *string `json:"status,omitempty"`
+	Authorized    *bool   `json:"authorized,omitempty"`
+	AuthToken     *string `json:"auth_token,omitempty"` // never echoed back
 }
 
 func (s *Server) updateRepository(w http.ResponseWriter, r *http.Request) {
@@ -350,12 +435,25 @@ func (s *Server) updateRepository(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.repos.UpdateConfiguration(r.Context(), id, req.DefaultBranch, req.Status); err != nil {
+	if err := s.repos.UpdateConfiguration(r.Context(), id, service.UpdateInput{
+		DefaultBranch: req.DefaultBranch,
+		Status:        req.Status,
+		Authorized:    req.Authorized,
+		AuthToken:     req.AuthToken,
+	}); err != nil {
+		if errors.Is(err, service.ErrEncryptionUnavailable) {
+			writeError(w, http.StatusServiceUnavailable, "encryption_unavailable", err.Error())
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "update_failed", "failed to update repository")
 		return
 	}
 
-	repo, _ := s.repos.GetRepository(r.Context(), id)
+	repo, err := s.repos.GetRepository(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "repository not found")
+		return
+	}
 	writeJSON(w, http.StatusOK, envelope{Data: toRepositoryResponse(repo)})
 }
 
@@ -413,6 +511,9 @@ type findingResponse struct {
 	Description       *string   `json:"description,omitempty"`
 	RemediationAdvice *string   `json:"remediation_advice,omitempty"`
 	Status            string    `json:"status"`
+	RiskScore         int       `json:"risk_score"`
+	CVSSScore         *float64  `json:"cvss_score,omitempty"`
+	FindingGroupID    *int64    `json:"finding_group_id,omitempty"`
 	CreatedAt         time.Time `json:"created_at"`
 	UpdatedAt         time.Time `json:"updated_at"`
 }
@@ -451,6 +552,9 @@ func toFindingResponse(f *domain.Finding) findingResponse {
 		Description:       f.Description,
 		RemediationAdvice: f.RemediationAdvice,
 		Status:            f.Status,
+		RiskScore:         f.RiskScore,
+		CVSSScore:         f.CVSSScore,
+		FindingGroupID:    f.FindingGroupID,
 		CreatedAt:         f.CreatedAt,
 		UpdatedAt:         f.UpdatedAt,
 	}
@@ -602,6 +706,24 @@ func (s *Server) executeScan(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, envelope{Data: map[string]string{"status": "executing"}})
 }
 
+// repoAssessed reports whether a repository has at least one completed scan
+// or any persisted findings (e.g. seeded data).
+func (s *Server) repoAssessed(ctx context.Context, repoID int64, findingCount int) bool {
+	if findingCount > 0 {
+		return true
+	}
+	scans, err := s.store.ListScanExecutions(ctx, repoID)
+	if err != nil {
+		return false
+	}
+	for _, sc := range scans {
+		if sc.Status == "completed" {
+			return true
+		}
+	}
+	return false
+}
+
 type auditEventResponse struct {
 	ID              int64          `json:"id"`
 	CreatedAt       time.Time      `json:"created_at"`
@@ -678,4 +800,162 @@ func (s *Server) listAuditEvents(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, envelope{Data: responses})
+}
+
+// Remediation proposal handlers
+
+type proposalResponse struct {
+	ID              int64     `json:"id"`
+	RepositoryID    int64     `json:"repository_id"`
+	FindingID       int64     `json:"finding_id"`
+	ScanExecutionID *int64    `json:"scan_execution_id,omitempty"`
+	Provider        string    `json:"provider"`
+	Model           *string   `json:"model,omitempty"`
+	Status          string    `json:"status"`
+	Title           string    `json:"title"`
+	Explanation     string    `json:"explanation"`
+	Diff            string    `json:"diff"`
+	AffectedFiles   []string  `json:"affected_files"`
+	Redacted        bool      `json:"redacted"`
+	ErrorMessage    *string   `json:"error_message,omitempty"`
+	RequestedBy     string    `json:"requested_by"`
+	DecidedBy       *string   `json:"decided_by,omitempty"`
+	DecidedAt       *string   `json:"decided_at,omitempty"`
+	DecisionReason  *string   `json:"decision_reason,omitempty"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
+}
+
+func toProposalResponse(p *domain.RemediationProposal) proposalResponse {
+	r := proposalResponse{
+		ID: p.ID, RepositoryID: p.RepositoryID, FindingID: p.FindingID, ScanExecutionID: p.ScanExecutionID,
+		Provider: p.Provider, Model: p.Model, Status: p.Status, Title: p.Title, Explanation: p.Explanation,
+		Diff: p.Diff, AffectedFiles: p.AffectedFiles, Redacted: p.Redacted, ErrorMessage: p.ErrorMessage,
+		RequestedBy: p.RequestedBy, DecidedBy: p.DecidedBy, DecisionReason: p.DecisionReason,
+		CreatedAt: p.CreatedAt, UpdatedAt: p.UpdatedAt,
+	}
+	if r.AffectedFiles == nil {
+		r.AffectedFiles = []string{}
+	}
+	if p.DecidedAt != nil {
+		t := p.DecidedAt.Format(time.RFC3339)
+		r.DecidedAt = &t
+	}
+	return r
+}
+
+type decisionRequest struct {
+	DecidedBy string  `json:"decided_by"`
+	Reason    *string `json:"reason,omitempty"`
+}
+
+func (s *Server) writeProposalError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, service.ErrRepositoryNotAuthorized):
+		writeError(w, http.StatusForbidden, "repository_not_authorized", "repository is not authorized for remediation")
+	case errors.Is(err, service.ErrProposalNotFound):
+		writeError(w, http.StatusNotFound, "not_found", "remediation proposal not found")
+	case errors.Is(err, service.ErrInvalidTransition):
+		writeError(w, http.StatusConflict, "invalid_transition", err.Error())
+	case errors.Is(err, service.ErrFindingNotActionable):
+		writeError(w, http.StatusConflict, "finding_not_open", "only open findings can be remediated")
+	case errors.Is(err, service.ErrProviderUnavailable):
+		writeError(w, http.StatusServiceUnavailable, "provider_unavailable", "remediation provider is not configured")
+	default:
+		writeError(w, http.StatusBadRequest, "remediation_failed", err.Error())
+	}
+}
+
+func (s *Server) generateProposal(w http.ResponseWriter, r *http.Request) {
+	findingID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "invalid finding ID")
+		return
+	}
+	var req decisionRequest
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&req)
+	}
+	if req.DecidedBy == "" {
+		req.DecidedBy = "api"
+	}
+	p, err := s.fixes.Generate(r.Context(), findingID, req.DecidedBy)
+	if err != nil {
+		s.writeProposalError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, envelope{Data: toProposalResponse(p)})
+}
+
+func (s *Server) listProposals(w http.ResponseWriter, r *http.Request) {
+	filters := map[string]interface{}{}
+	q := r.URL.Query()
+	for _, key := range []string{"repository_id", "finding_id"} {
+		if v := q.Get(key); v != "" {
+			id, err := strconv.ParseInt(v, 10, 64)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "invalid_filter", "invalid "+key)
+				return
+			}
+			filters[key] = id
+		}
+	}
+	if v := q.Get("status"); v != "" {
+		filters["status"] = v
+	}
+	proposals, err := s.fixes.List(r.Context(), filters)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "list_failed", "failed to list remediation proposals")
+		return
+	}
+	out := make([]proposalResponse, 0, len(proposals))
+	for _, p := range proposals {
+		out = append(out, toProposalResponse(p))
+	}
+	writeJSON(w, http.StatusOK, envelope{Data: out})
+}
+
+func (s *Server) getProposal(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "invalid proposal ID")
+		return
+	}
+	p, err := s.fixes.Get(r.Context(), id)
+	if err != nil {
+		s.writeProposalError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, envelope{Data: toProposalResponse(p)})
+}
+
+func (s *Server) approveProposal(w http.ResponseWriter, r *http.Request) {
+	s.decideProposal(w, r, true)
+}
+
+func (s *Server) rejectProposal(w http.ResponseWriter, r *http.Request) {
+	s.decideProposal(w, r, false)
+}
+
+func (s *Server) decideProposal(w http.ResponseWriter, r *http.Request, approve bool) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "invalid proposal ID")
+		return
+	}
+	var req decisionRequest
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&req)
+	}
+	var p *domain.RemediationProposal
+	if approve {
+		p, err = s.fixes.Approve(r.Context(), id, req.DecidedBy)
+	} else {
+		p, err = s.fixes.Reject(r.Context(), id, req.DecidedBy, req.Reason)
+	}
+	if err != nil {
+		s.writeProposalError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, envelope{Data: toProposalResponse(p)})
 }

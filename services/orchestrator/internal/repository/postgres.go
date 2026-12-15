@@ -121,9 +121,9 @@ func (ps *PostgresStore) ListRepositories(ctx context.Context, filters map[strin
 func (ps *PostgresStore) UpdateRepository(ctx context.Context, r *domain.Repository) error {
 	_, err := ps.db.Exec(ctx, `
 		UPDATE repositories 
-		SET updated_at = NOW(), authorized = $1, default_branch = $2, status = $3, status_message = $4, last_accessed_at = $5
-		WHERE id = $6
-	`, r.Authorized, r.DefaultBranch, r.Status, r.StatusMessage, time.Now(), r.ID)
+		SET updated_at = NOW(), authorized = $1, default_branch = $2, status = $3, status_message = $4, last_accessed_at = $5, authorization_token_encrypted = $6
+		WHERE id = $7
+	`, r.Authorized, r.DefaultBranch, r.Status, r.StatusMessage, time.Now(), r.AuthorizationToken, r.ID)
 
 	return err
 }
@@ -215,6 +215,17 @@ func (ps *PostgresStore) UpdateScanExecutionStatus(ctx context.Context, id int64
 	return err
 }
 
+// UpdateScanExecutionResult records a scan's terminal status and findings count.
+func (ps *PostgresStore) UpdateScanExecutionResult(ctx context.Context, id int64, status string, findingsCount int, errorMsg *string) error {
+	_, err := ps.db.Exec(ctx, `
+		UPDATE scan_executions
+		SET status = $1, findings_count = $2, error_message = $3, completed_at = NOW(), updated_at = NOW()
+		WHERE id = $4
+	`, status, findingsCount, errorMsg, id)
+
+	return err
+}
+
 // TransitionScanExecutionStatus atomically transitions a scan execution's
 // status, succeeding only when the current status matches fromStatus.
 func (ps *PostgresStore) TransitionScanExecutionStatus(ctx context.Context, id int64, fromStatus, toStatus string) (bool, error) {
@@ -235,10 +246,10 @@ func (ps *PostgresStore) TransitionScanExecutionStatus(ctx context.Context, id i
 func (ps *PostgresStore) StoreFinding(ctx context.Context, f *domain.Finding) (int64, error) {
 	var id int64
 	err := ps.db.QueryRow(ctx, `
-		INSERT INTO findings (scan_execution_id, repository_id, external_id, scanner, severity, category, rule_id, rule_name, file_path, start_line, end_line, description, remediation_advice, status)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+		INSERT INTO findings (scan_execution_id, repository_id, external_id, scanner, severity, category, rule_id, rule_name, file_path, start_line, end_line, description, remediation_advice, status, risk_score, cvss_score)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
 		RETURNING id
-	`, f.ScanExecutionID, f.RepositoryID, f.ExternalID, f.Scanner, f.Severity, f.Category, f.RuleID, f.RuleName, f.FilePath, f.StartLine, f.EndLine, f.Description, f.RemediationAdvice, f.Status).Scan(&id)
+	`, f.ScanExecutionID, f.RepositoryID, f.ExternalID, f.Scanner, f.Severity, f.Category, f.RuleID, f.RuleName, f.FilePath, f.StartLine, f.EndLine, f.Description, f.RemediationAdvice, f.Status, f.RiskScore, f.CVSSScore).Scan(&id)
 
 	return id, err
 }
@@ -247,10 +258,10 @@ func (ps *PostgresStore) StoreFinding(ctx context.Context, f *domain.Finding) (i
 func (ps *PostgresStore) GetFinding(ctx context.Context, id int64) (*domain.Finding, error) {
 	f := &domain.Finding{}
 	err := ps.db.QueryRow(ctx, `
-		SELECT id, created_at, updated_at, scan_execution_id, repository_id, external_id, scanner, severity, category, rule_id, rule_name, file_path, start_line, end_line, description, remediation_advice, status, status_changed_at
+		SELECT id, created_at, updated_at, scan_execution_id, repository_id, external_id, scanner, severity, category, rule_id, rule_name, file_path, start_line, end_line, description, remediation_advice, status, status_changed_at, risk_score, cvss_score, finding_group_id
 		FROM findings WHERE id = $1
 	`, id).Scan(
-		&f.ID, &f.CreatedAt, &f.UpdatedAt, &f.ScanExecutionID, &f.RepositoryID, &f.ExternalID, &f.Scanner, &f.Severity, &f.Category, &f.RuleID, &f.RuleName, &f.FilePath, &f.StartLine, &f.EndLine, &f.Description, &f.RemediationAdvice, &f.Status, &f.StatusChangedAt,
+		&f.ID, &f.CreatedAt, &f.UpdatedAt, &f.ScanExecutionID, &f.RepositoryID, &f.ExternalID, &f.Scanner, &f.Severity, &f.Category, &f.RuleID, &f.RuleName, &f.FilePath, &f.StartLine, &f.EndLine, &f.Description, &f.RemediationAdvice, &f.Status, &f.StatusChangedAt, &f.RiskScore, &f.CVSSScore, &f.FindingGroupID,
 	)
 
 	if err == pgx.ErrNoRows {
@@ -263,8 +274,8 @@ func (ps *PostgresStore) GetFinding(ctx context.Context, id int64) (*domain.Find
 // ListFindings retrieves findings for a repository.
 func (ps *PostgresStore) ListFindings(ctx context.Context, repositoryID int64) ([]*domain.Finding, error) {
 	rows, err := ps.db.Query(ctx, `
-		SELECT id, created_at, updated_at, scan_execution_id, repository_id, external_id, scanner, severity, category, rule_id, rule_name, file_path, start_line, end_line, description, remediation_advice, status, status_changed_at
-		FROM findings WHERE repository_id = $1 ORDER BY created_at DESC
+		SELECT id, created_at, updated_at, scan_execution_id, repository_id, external_id, scanner, severity, category, rule_id, rule_name, file_path, start_line, end_line, description, remediation_advice, status, status_changed_at, risk_score, cvss_score, finding_group_id
+		FROM findings WHERE repository_id = $1 ORDER BY risk_score DESC, created_at DESC
 	`, repositoryID)
 
 	if err != nil {
@@ -276,7 +287,7 @@ func (ps *PostgresStore) ListFindings(ctx context.Context, repositoryID int64) (
 	for rows.Next() {
 		f := &domain.Finding{}
 		if err := rows.Scan(
-			&f.ID, &f.CreatedAt, &f.UpdatedAt, &f.ScanExecutionID, &f.RepositoryID, &f.ExternalID, &f.Scanner, &f.Severity, &f.Category, &f.RuleID, &f.RuleName, &f.FilePath, &f.StartLine, &f.EndLine, &f.Description, &f.RemediationAdvice, &f.Status, &f.StatusChangedAt,
+			&f.ID, &f.CreatedAt, &f.UpdatedAt, &f.ScanExecutionID, &f.RepositoryID, &f.ExternalID, &f.Scanner, &f.Severity, &f.Category, &f.RuleID, &f.RuleName, &f.FilePath, &f.StartLine, &f.EndLine, &f.Description, &f.RemediationAdvice, &f.Status, &f.StatusChangedAt, &f.RiskScore, &f.CVSSScore, &f.FindingGroupID,
 		); err != nil {
 			return nil, fmt.Errorf("failed to scan finding: %w", err)
 		}
@@ -289,7 +300,7 @@ func (ps *PostgresStore) ListFindings(ctx context.Context, repositoryID int64) (
 // FindingsByStatus retrieves findings for a repository with a specific status.
 func (ps *PostgresStore) FindingsByStatus(ctx context.Context, repositoryID int64, status string) ([]*domain.Finding, error) {
 	rows, err := ps.db.Query(ctx, `
-		SELECT id, created_at, updated_at, scan_execution_id, repository_id, external_id, scanner, severity, category, rule_id, rule_name, file_path, start_line, end_line, description, remediation_advice, status, status_changed_at
+		SELECT id, created_at, updated_at, scan_execution_id, repository_id, external_id, scanner, severity, category, rule_id, rule_name, file_path, start_line, end_line, description, remediation_advice, status, status_changed_at, risk_score, cvss_score, finding_group_id
 		FROM findings WHERE repository_id = $1 AND status = $2 ORDER BY severity DESC, created_at DESC
 	`, repositoryID, status)
 
@@ -302,7 +313,7 @@ func (ps *PostgresStore) FindingsByStatus(ctx context.Context, repositoryID int6
 	for rows.Next() {
 		f := &domain.Finding{}
 		if err := rows.Scan(
-			&f.ID, &f.CreatedAt, &f.UpdatedAt, &f.ScanExecutionID, &f.RepositoryID, &f.ExternalID, &f.Scanner, &f.Severity, &f.Category, &f.RuleID, &f.RuleName, &f.FilePath, &f.StartLine, &f.EndLine, &f.Description, &f.RemediationAdvice, &f.Status, &f.StatusChangedAt,
+			&f.ID, &f.CreatedAt, &f.UpdatedAt, &f.ScanExecutionID, &f.RepositoryID, &f.ExternalID, &f.Scanner, &f.Severity, &f.Category, &f.RuleID, &f.RuleName, &f.FilePath, &f.StartLine, &f.EndLine, &f.Description, &f.RemediationAdvice, &f.Status, &f.StatusChangedAt, &f.RiskScore, &f.CVSSScore, &f.FindingGroupID,
 		); err != nil {
 			return nil, fmt.Errorf("failed to scan finding: %w", err)
 		}
@@ -595,10 +606,10 @@ func (ps *PostgresStore) ListAuditEvents(ctx context.Context, filters map[string
 func (ps *PostgresStore) CreateFinding(ctx context.Context, f *domain.Finding) (int64, error) {
 	var id int64
 	err := ps.db.QueryRow(ctx, `
-		INSERT INTO findings (scan_execution_id, repository_id, external_id, scanner, severity, category, rule_id, rule_name, file_path, start_line, end_line, description, remediation_advice, status, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+		INSERT INTO findings (scan_execution_id, repository_id, external_id, scanner, severity, category, rule_id, rule_name, file_path, start_line, end_line, description, remediation_advice, status, created_at, updated_at, risk_score, cvss_score)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
 		RETURNING id
-	`, f.ScanExecutionID, f.RepositoryID, f.ExternalID, f.Scanner, f.Severity, f.Category, f.RuleID, f.RuleName, f.FilePath, f.StartLine, f.EndLine, f.Description, f.RemediationAdvice, f.Status, f.CreatedAt, f.UpdatedAt).Scan(&id)
+	`, f.ScanExecutionID, f.RepositoryID, f.ExternalID, f.Scanner, f.Severity, f.Category, f.RuleID, f.RuleName, f.FilePath, f.StartLine, f.EndLine, f.Description, f.RemediationAdvice, f.Status, f.CreatedAt, f.UpdatedAt, f.RiskScore, f.CVSSScore).Scan(&id)
 
 	return id, err
 }
@@ -607,10 +618,10 @@ func (ps *PostgresStore) CreateFinding(ctx context.Context, f *domain.Finding) (
 func (ps *PostgresStore) GetFindingByExternalID(ctx context.Context, repositoryID int64, externalID string) (*domain.Finding, error) {
 	f := &domain.Finding{}
 	err := ps.db.QueryRow(ctx, `
-		SELECT id, created_at, updated_at, scan_execution_id, repository_id, external_id, scanner, severity, category, rule_id, rule_name, file_path, start_line, end_line, description, remediation_advice, status, status_changed_at
+		SELECT id, created_at, updated_at, scan_execution_id, repository_id, external_id, scanner, severity, category, rule_id, rule_name, file_path, start_line, end_line, description, remediation_advice, status, status_changed_at, risk_score, cvss_score, finding_group_id
 		FROM findings WHERE repository_id = $1 AND external_id = $2
 	`, repositoryID, externalID).Scan(
-		&f.ID, &f.CreatedAt, &f.UpdatedAt, &f.ScanExecutionID, &f.RepositoryID, &f.ExternalID, &f.Scanner, &f.Severity, &f.Category, &f.RuleID, &f.RuleName, &f.FilePath, &f.StartLine, &f.EndLine, &f.Description, &f.RemediationAdvice, &f.Status, &f.StatusChangedAt,
+		&f.ID, &f.CreatedAt, &f.UpdatedAt, &f.ScanExecutionID, &f.RepositoryID, &f.ExternalID, &f.Scanner, &f.Severity, &f.Category, &f.RuleID, &f.RuleName, &f.FilePath, &f.StartLine, &f.EndLine, &f.Description, &f.RemediationAdvice, &f.Status, &f.StatusChangedAt, &f.RiskScore, &f.CVSSScore, &f.FindingGroupID,
 	)
 
 	if err == pgx.ErrNoRows {
@@ -623,8 +634,8 @@ func (ps *PostgresStore) GetFindingByExternalID(ctx context.Context, repositoryI
 // ListFindingsByScan retrieves findings for a specific scan execution.
 func (ps *PostgresStore) ListFindingsByScan(ctx context.Context, scanExecutionID int64) ([]*domain.Finding, error) {
 	rows, err := ps.db.Query(ctx, `
-		SELECT id, created_at, updated_at, scan_execution_id, repository_id, external_id, scanner, severity, category, rule_id, rule_name, file_path, start_line, end_line, description, remediation_advice, status, status_changed_at
-		FROM findings WHERE scan_execution_id = $1 ORDER BY severity DESC, created_at DESC
+		SELECT id, created_at, updated_at, scan_execution_id, repository_id, external_id, scanner, severity, category, rule_id, rule_name, file_path, start_line, end_line, description, remediation_advice, status, status_changed_at, risk_score, cvss_score, finding_group_id
+		FROM findings WHERE scan_execution_id = $1 ORDER BY risk_score DESC, created_at DESC
 	`, scanExecutionID)
 
 	if err != nil {
@@ -636,7 +647,7 @@ func (ps *PostgresStore) ListFindingsByScan(ctx context.Context, scanExecutionID
 	for rows.Next() {
 		f := &domain.Finding{}
 		if err := rows.Scan(
-			&f.ID, &f.CreatedAt, &f.UpdatedAt, &f.ScanExecutionID, &f.RepositoryID, &f.ExternalID, &f.Scanner, &f.Severity, &f.Category, &f.RuleID, &f.RuleName, &f.FilePath, &f.StartLine, &f.EndLine, &f.Description, &f.RemediationAdvice, &f.Status, &f.StatusChangedAt,
+			&f.ID, &f.CreatedAt, &f.UpdatedAt, &f.ScanExecutionID, &f.RepositoryID, &f.ExternalID, &f.Scanner, &f.Severity, &f.Category, &f.RuleID, &f.RuleName, &f.FilePath, &f.StartLine, &f.EndLine, &f.Description, &f.RemediationAdvice, &f.Status, &f.StatusChangedAt, &f.RiskScore, &f.CVSSScore, &f.FindingGroupID,
 		); err != nil {
 			return nil, fmt.Errorf("failed to scan finding: %w", err)
 		}
@@ -652,9 +663,140 @@ func (ps *PostgresStore) UpdateFinding(ctx context.Context, f *domain.Finding) e
 		UPDATE findings 
 		SET scan_execution_id = $1, severity = $2, category = $3, rule_id = $4, rule_name = $5, 
 		    file_path = $6, start_line = $7, end_line = $8, description = $9, remediation_advice = $10,
-		    status = $11, updated_at = $12
-		WHERE id = $13
-	`, f.ScanExecutionID, f.Severity, f.Category, f.RuleID, f.RuleName, f.FilePath, f.StartLine, f.EndLine, f.Description, f.RemediationAdvice, f.Status, time.Now(), f.ID)
+		    status = $11, updated_at = $12, risk_score = $13, cvss_score = $14
+		WHERE id = $15
+	`, f.ScanExecutionID, f.Severity, f.Category, f.RuleID, f.RuleName, f.FilePath, f.StartLine, f.EndLine, f.Description, f.RemediationAdvice, f.Status, time.Now(), f.RiskScore, f.CVSSScore, f.ID)
 
+	return err
+}
+
+// UpsertFindingGroup creates or updates a deduplication group keyed by
+// (repository_id, fingerprint), refreshing all aggregated columns.
+func (ps *PostgresStore) UpsertFindingGroup(ctx context.Context, g *domain.FindingGroup) (int64, error) {
+	var id int64
+	err := ps.db.QueryRow(ctx, `
+		INSERT INTO finding_groups (repository_id, fingerprint, scanner, category, rule_id, rule_name, file_path, start_line, severity, risk_score, first_seen_at, last_seen_at, occurrence_count, status)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+		ON CONFLICT (repository_id, fingerprint) DO UPDATE SET
+			scanner = EXCLUDED.scanner,
+			category = EXCLUDED.category,
+			severity = EXCLUDED.severity,
+			risk_score = EXCLUDED.risk_score,
+			last_seen_at = EXCLUDED.last_seen_at,
+			occurrence_count = EXCLUDED.occurrence_count,
+			status = EXCLUDED.status,
+			updated_at = NOW()
+		RETURNING id
+	`, g.RepositoryID, g.Fingerprint, g.Scanner, g.Category, g.RuleID, g.RuleName, g.FilePath, g.StartLine, g.Severity, g.RiskScore, g.FirstSeenAt, g.LastSeenAt, g.OccurrenceCount, g.Status).Scan(&id)
+	return id, err
+}
+
+// AssignFindingGroup links findings to their deduplication group.
+func (ps *PostgresStore) AssignFindingGroup(ctx context.Context, groupID int64, findingIDs []int64) error {
+	_, err := ps.db.Exec(ctx, `
+		UPDATE findings SET finding_group_id = $1, updated_at = NOW() WHERE id = ANY($2)
+	`, groupID, findingIDs)
+	return err
+}
+
+// ListFindingGroups retrieves deduplication groups for a repository,
+// highest risk first.
+func (ps *PostgresStore) ListFindingGroups(ctx context.Context, repositoryID int64) ([]*domain.FindingGroup, error) {
+	rows, err := ps.db.Query(ctx, `
+		SELECT id, created_at, updated_at, repository_id, fingerprint, scanner, category, rule_id, rule_name, file_path, start_line, severity, risk_score, first_seen_at, last_seen_at, occurrence_count, status
+		FROM finding_groups WHERE repository_id = $1 ORDER BY risk_score DESC, id
+	`, repositoryID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list finding groups: %w", err)
+	}
+	defer rows.Close()
+
+	var groups []*domain.FindingGroup
+	for rows.Next() {
+		g := &domain.FindingGroup{}
+		if err := rows.Scan(
+			&g.ID, &g.CreatedAt, &g.UpdatedAt, &g.RepositoryID, &g.Fingerprint, &g.Scanner, &g.Category, &g.RuleID, &g.RuleName, &g.FilePath, &g.StartLine, &g.Severity, &g.RiskScore, &g.FirstSeenAt, &g.LastSeenAt, &g.OccurrenceCount, &g.Status,
+		); err != nil {
+			return nil, fmt.Errorf("failed to scan finding group: %w", err)
+		}
+		groups = append(groups, g)
+	}
+	return groups, rows.Err()
+}
+
+const proposalColumns = `id, created_at, updated_at, repository_id, finding_id, scan_execution_id, provider, model, status, title, explanation, diff, affected_files, redacted, error_message, requested_by, decided_by, decided_at, decision_reason`
+
+func scanProposal(row pgx.Row) (*domain.RemediationProposal, error) {
+	p := &domain.RemediationProposal{}
+	err := row.Scan(&p.ID, &p.CreatedAt, &p.UpdatedAt, &p.RepositoryID, &p.FindingID, &p.ScanExecutionID, &p.Provider, &p.Model, &p.Status, &p.Title, &p.Explanation, &p.Diff, &p.AffectedFiles, &p.Redacted, &p.ErrorMessage, &p.RequestedBy, &p.DecidedBy, &p.DecidedAt, &p.DecisionReason)
+	if err != nil {
+		return nil, err
+	}
+	if p.AffectedFiles == nil {
+		p.AffectedFiles = []string{}
+	}
+	return p, nil
+}
+
+// CreateRemediationProposal persists a new proposal.
+func (ps *PostgresStore) CreateRemediationProposal(ctx context.Context, p *domain.RemediationProposal) (int64, error) {
+	var id int64
+	err := ps.db.QueryRow(ctx, `
+		INSERT INTO remediation_proposals (repository_id, finding_id, scan_execution_id, provider, model, status, title, explanation, diff, affected_files, redacted, error_message, requested_by)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+		RETURNING id
+	`, p.RepositoryID, p.FindingID, p.ScanExecutionID, p.Provider, p.Model, p.Status, p.Title, p.Explanation, p.Diff, p.AffectedFiles, p.Redacted, p.ErrorMessage, p.RequestedBy).Scan(&id)
+	return id, err
+}
+
+// GetRemediationProposal retrieves a proposal by ID.
+func (ps *PostgresStore) GetRemediationProposal(ctx context.Context, id int64) (*domain.RemediationProposal, error) {
+	p, err := scanProposal(ps.db.QueryRow(ctx, `SELECT `+proposalColumns+` FROM remediation_proposals WHERE id = $1`, id))
+	if err == pgx.ErrNoRows {
+		return nil, errors.New("remediation proposal not found")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to get remediation proposal: %w", err)
+	}
+	return p, nil
+}
+
+// ListRemediationProposals lists proposals, optionally filtered by
+// repository_id, finding_id, or status. Newest first.
+func (ps *PostgresStore) ListRemediationProposals(ctx context.Context, filters map[string]interface{}) ([]*domain.RemediationProposal, error) {
+	query := `SELECT ` + proposalColumns + ` FROM remediation_proposals WHERE 1=1`
+	var args []interface{}
+	for _, key := range []string{"repository_id", "finding_id", "status"} {
+		if v, ok := filters[key]; ok {
+			args = append(args, v)
+			query += fmt.Sprintf(" AND %s = $%d", key, len(args))
+		}
+	}
+	query += " ORDER BY created_at DESC, id DESC"
+
+	rows, err := ps.db.Query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list remediation proposals: %w", err)
+	}
+	defer rows.Close()
+
+	proposals := []*domain.RemediationProposal{}
+	for rows.Next() {
+		p, err := scanProposal(rows)
+		if err != nil {
+			return nil, fmt.Errorf("failed to scan remediation proposal: %w", err)
+		}
+		proposals = append(proposals, p)
+	}
+	return proposals, rows.Err()
+}
+
+// UpdateRemediationProposalDecision records a human decision on a proposal.
+func (ps *PostgresStore) UpdateRemediationProposalDecision(ctx context.Context, id int64, status, decidedBy string, reason *string) error {
+	_, err := ps.db.Exec(ctx, `
+		UPDATE remediation_proposals
+		SET status = $1, decided_by = $2, decision_reason = $3, decided_at = NOW(), updated_at = NOW()
+		WHERE id = $4
+	`, status, decidedBy, reason, id)
 	return err
 }

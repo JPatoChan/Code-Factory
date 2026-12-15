@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { Link } from "react-router-dom";
 import { Card, EmptyState } from "../components/ui";
 import { PageHeader } from "./PlaceholderPage";
 
@@ -21,11 +22,20 @@ interface Finding {
   description?: string;
   remediation_advice?: string;
   status: string;
+  risk_score: number;
+  cvss_score?: number;
+  finding_group_id?: number;
 }
 
 interface FindingRow extends Finding {
   repository: string;
   demo: boolean;
+}
+
+// One row per unique vulnerability group; original detections stay intact.
+interface GroupedRow extends FindingRow {
+  detections: number;
+  sources: string[];
 }
 
 const severityColors: Record<string, string> = {
@@ -71,6 +81,7 @@ export function FindingsPage() {
   const [scanner, setScanner] = useState("all");
   const [repository, setRepository] = useState("all");
   const [search, setSearch] = useState("");
+  const [sortBy, setSortBy] = useState<"risk" | "severity">("risk");
   const [expanded, setExpanded] = useState<number | null>(null);
 
   useEffect(() => {
@@ -112,15 +123,40 @@ export function FindingsPage() {
     return () => { active = false; };
   }, []);
 
-  const filtered = findings.filter((f) =>
+  // Collapse duplicates: one row per deduplication group, represented by its
+  // highest-risk detection; detection count and scanner sources preserved.
+  const rowMap = new Map<string, GroupedRow>();
+  for (const f of findings) {
+    const key = f.finding_group_id
+      ? `g:${f.repository_id}:${f.finding_group_id}`
+      : `f:${f.id}`;
+    const existing = rowMap.get(key);
+    if (!existing) {
+      rowMap.set(key, { ...f, detections: 1, sources: [f.scanner] });
+    } else {
+      existing.detections += 1;
+      if (!existing.sources.includes(f.scanner)) existing.sources.push(f.scanner);
+      if ((f.risk_score ?? 0) > (existing.risk_score ?? 0)) {
+        Object.assign(existing, f, {
+          detections: existing.detections,
+          sources: existing.sources,
+        });
+      }
+    }
+  }
+  const rows = [...rowMap.values()];
+
+  const filtered = rows.filter((f) =>
     (severity === "all" || f.severity.toLowerCase() === severity) &&
-    (scanner === "all" || f.scanner === scanner) &&
+    (scanner === "all" || f.sources.includes(scanner)) &&
     (repository === "all" || String(f.repository_id) === repository) &&
     `${f.rule_name} ${f.file_path} ${f.repository} ${f.category}`
       .toLowerCase().includes(search.toLowerCase())
   ).sort((a, b) =>
-    (severityOrder[a.severity.toLowerCase()] ?? 99) -
-    (severityOrder[b.severity.toLowerCase()] ?? 99)
+    sortBy === "risk"
+      ? (b.risk_score ?? 0) - (a.risk_score ?? 0)
+      : (severityOrder[a.severity.toLowerCase()] ?? 99) -
+        (severityOrder[b.severity.toLowerCase()] ?? 99)
   );
 
   return (
@@ -155,15 +191,15 @@ export function FindingsPage() {
             }}
           >
             <div style={{ fontSize: "0.8rem", textTransform: "capitalize" }}>
-              {level === "all" ? "Total Findings" : level}
+              {level === "all" ? "Unique Findings" : level}
             </div>
             <div style={{
               fontSize: "1.7rem",
               fontWeight: 600,
               color: severityColors[level] || "#e2e8f0",
             }}>
-              {level === "all" ? findings.length :
-                findings.filter((f) => f.severity.toLowerCase() === level).length}
+              {level === "all" ? rows.length :
+                rows.filter((f) => f.severity.toLowerCase() === level).length}
             </div>
           </button>
         ))}
@@ -200,6 +236,12 @@ export function FindingsPage() {
             )}
           </select>
 
+          <select aria-label="Sort by" style={controlStyle}
+            value={sortBy} onChange={(e) => setSortBy(e.target.value as "risk" | "severity")}>
+            <option value="risk">Sort: Risk score</option>
+            <option value="severity">Sort: Severity</option>
+          </select>
+
           <select aria-label="Repository" style={controlStyle}
             value={repository} onChange={(e) => setRepository(e.target.value)}>
             <option value="all">All repositories</option>
@@ -221,7 +263,7 @@ export function FindingsPage() {
         ) : (
           <>
             <p style={{ color: "#a8b5c2", fontSize: "0.8rem" }}>
-              Showing {filtered.length} of {findings.length} findings
+              Showing {filtered.length} of {rows.length} unique findings ({findings.length} scanner detections)
             </p>
 
             <div style={{ overflowX: "auto" }}>
@@ -233,7 +275,7 @@ export function FindingsPage() {
               }}>
                 <thead>
                   <tr style={{ color: "#a8b5c2", background: "#202e38" }}>
-                    {["Severity", "Finding", "Repository", "Scanner", "Status"].map((h) =>
+                    {["Risk", "Severity", "Finding", "Repository", "Scanner", "Status"].map((h) =>
                       <th key={h} style={{ padding: "0.8rem" }}>{h}</th>
                     )}
                   </tr>
@@ -258,10 +300,33 @@ export function FindingsPage() {
 }
 
 function FindingTableRow({ finding: f, expanded, toggle }: {
-  finding: FindingRow;
+  finding: GroupedRow;
   expanded: boolean;
   toggle: () => void;
 }) {
+  const [proposing, setProposing] = useState(false);
+  const [proposal, setProposal] = useState<{ id: number; status: string; error_message?: string } | null>(null);
+  const [proposeError, setProposeError] = useState<string | null>(null);
+
+  const proposeFix = async () => {
+    try {
+      setProposing(true);
+      setProposeError(null);
+      const res = await fetch(`/api/v1/findings/${f.id}/remediation-proposals`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ decided_by: "reviewer" }),
+      });
+      const body = (await res.json()) as { data?: { id: number; status: string; error_message?: string }; error?: { message: string } };
+      if (!res.ok || !body.data) throw new Error(body.error?.message || "Failed to generate proposal");
+      setProposal(body.data);
+    } catch (err) {
+      setProposeError(err instanceof Error ? err.message : "Failed to generate proposal");
+    } finally {
+      setProposing(false);
+    }
+  };
+
   const cell = {
     padding: "0.75rem",
     borderBottom: "1px solid #30414c",
@@ -271,6 +336,14 @@ function FindingTableRow({ finding: f, expanded, toggle }: {
   return (
     <>
       <tr>
+        <td style={cell}>
+          <span style={{
+            fontWeight: 700,
+            color: f.risk_score >= 80 ? "#f87171" : f.risk_score >= 50 ? "#facc15" : "#4ade80",
+          }}>
+            {f.risk_score ?? 0}
+          </span>
+        </td>
         <td style={cell}>
           <span style={{
             color: severityColors[f.severity.toLowerCase()] || "#a8b5c2",
@@ -292,6 +365,11 @@ function FindingTableRow({ finding: f, expanded, toggle }: {
             textAlign: "left",
           }}>
             {expanded ? "−" : "+"} {f.rule_name}
+            {f.detections > 1 && (
+              <span style={{ color: "#5eead4", fontSize: "0.75rem", marginLeft: "0.4rem" }}>
+                ×{f.detections}
+              </span>
+            )}
           </button>
           <div style={{
             color: "#a8b5c2",
@@ -303,17 +381,39 @@ function FindingTableRow({ finding: f, expanded, toggle }: {
           </div>
         </td>
         <td style={cell}>{f.repository.split("/").pop()}</td>
-        <td style={cell}>{f.scanner}</td>
+        <td style={cell}>{f.sources.join(", ")}</td>
         <td style={{ ...cell, color: "#5eead4" }}>{f.status}</td>
       </tr>
       {expanded && (
         <tr>
-          <td colSpan={5} style={{ ...cell, background: "#202e38" }}>
+          <td colSpan={6} style={{ ...cell, background: "#202e38" }}>
             <strong>Description</strong>
             <p>{f.description || "No description available."}</p>
             <strong>Remediation guidance</strong>
             <p>{f.remediation_advice || "No remediation guidance available."}</p>
-            <small>Category: {f.category}</small>
+            <small>
+              Category: {f.category} · Heuristic risk score: {f.risk_score ?? 0}/100
+              {f.cvss_score != null ? ` · CVSS (standardized): ${f.cvss_score}` : " · CVSS: not reported"}
+            </small>
+            <div style={{ marginTop: "0.75rem", display: "flex", gap: "0.75rem", alignItems: "center", flexWrap: "wrap" }}>
+              {f.status === "open" && (
+                <button
+                  onClick={() => void proposeFix()}
+                  disabled={proposing}
+                  className="btn btn-primary"
+                >
+                  {proposing ? "Generating…" : "Propose fix"}
+                </button>
+              )}
+              {proposal && (
+                <span style={{ fontSize: "0.8rem", color: proposal.status === "proposed" ? "#5eead4" : "#fbbf24" }}>
+                  Proposal #{proposal.id} {proposal.status}
+                  {proposal.error_message ? ` — ${proposal.error_message}` : ""} ·{" "}
+                  <Link to="/jobs" style={{ color: "#93c5fd" }}>Review</Link>
+                </span>
+              )}
+              {proposeError && <span style={{ fontSize: "0.8rem", color: "#fca5a5" }}>{proposeError}</span>}
+            </div>
           </td>
         </tr>
       )}

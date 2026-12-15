@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/url"
 
+	"github.com/pakoanalytics/codefactory/orchestrator/internal/crypto"
 	"github.com/pakoanalytics/codefactory/orchestrator/internal/domain"
 	"github.com/pakoanalytics/codefactory/orchestrator/internal/repository"
 )
@@ -15,14 +16,31 @@ import (
 type RepositoriesService struct {
 	log   *slog.Logger
 	store repository.Store
+	cipher *crypto.Cipher // nil => credentials cannot be stored
 }
 
 // NewRepositoriesService creates a new service instance.
-func NewRepositoriesService(log *slog.Logger, store repository.Store) *RepositoriesService {
+func NewRepositoriesService(log *slog.Logger, store repository.Store, cipher *crypto.Cipher) *RepositoriesService {
 	return &RepositoriesService{
-		log:   log,
-		store: store,
+		log:    log,
+		store:  store,
+		cipher: cipher,
 	}
+}
+
+// ErrEncryptionUnavailable is returned when a credential would have to be
+// stored but no encryption key is configured.
+var ErrEncryptionUnavailable = errors.New("credential encryption is not configured; set CREDENTIAL_ENCRYPTION_KEY")
+
+func (rs *RepositoriesService) sealToken(token string) (string, error) {
+	if token == "" {
+		return "", nil
+	}
+	sealed, err := rs.cipher.Encrypt(token)
+	if errors.Is(err, crypto.ErrNoKey) {
+		return "", ErrEncryptionUnavailable
+	}
+	return sealed, err
 }
 
 // RegisterInput represents repository registration request.
@@ -77,10 +95,12 @@ func (rs *RepositoriesService) Register(ctx context.Context, input RegisterInput
 		repo.DefaultBranch = "main"
 	}
 
-	// In production, encrypt the token before storing
 	if input.AuthToken != nil && *input.AuthToken != "" && input.Authorized {
-		// TODO: Implement encryption
-		repo.AuthorizationToken = *input.AuthToken
+		sealed, err := rs.sealToken(*input.AuthToken)
+		if err != nil {
+			return nil, err
+		}
+		repo.AuthorizationToken = sealed
 	}
 
 	id, err := rs.store.RegisterRepository(ctx, repo)
@@ -115,19 +135,44 @@ func (rs *RepositoriesService) ListRepositories(ctx context.Context) ([]*domain.
 	return repos, nil
 }
 
-// UpdateConfiguration updates repository configuration.
-func (rs *RepositoriesService) UpdateConfiguration(ctx context.Context, id int64, defaultBranch *string, status *string) error {
+// UpdateInput holds the editable repository fields; nil fields are unchanged.
+type UpdateInput struct {
+	DefaultBranch *string
+	Status        *string
+	Authorized    *bool
+	AuthToken     *string // empty string clears the stored credential
+}
+
+// UpdateConfiguration updates repository configuration. Credentials are only
+// retained for authorized repositories; revoking authorization clears them.
+func (rs *RepositoriesService) UpdateConfiguration(ctx context.Context, id int64, in UpdateInput) error {
 	repo, err := rs.store.GetRepository(ctx, id)
 	if err != nil {
 		return err
 	}
 
-	if defaultBranch != nil && *defaultBranch != "" {
-		repo.DefaultBranch = *defaultBranch
+	if in.DefaultBranch != nil && *in.DefaultBranch != "" {
+		repo.DefaultBranch = *in.DefaultBranch
 	}
 
-	if status != nil && isValidStatus(*status) {
-		repo.Status = *status
+	if in.Status != nil && isValidStatus(*in.Status) {
+		repo.Status = *in.Status
+	}
+
+	if in.Authorized != nil {
+		repo.Authorized = *in.Authorized
+	}
+
+	if in.AuthToken != nil {
+		sealed, err := rs.sealToken(*in.AuthToken)
+		if err != nil {
+			return err
+		}
+		repo.AuthorizationToken = sealed
+	}
+
+	if !repo.Authorized {
+		repo.AuthorizationToken = ""
 	}
 
 	if err := rs.store.UpdateRepository(ctx, repo); err != nil {

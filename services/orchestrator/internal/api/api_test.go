@@ -2,18 +2,22 @@ package api
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/pakoanalytics/codefactory/orchestrator/internal/crypto"
 	"github.com/pakoanalytics/codefactory/orchestrator/internal/domain"
+	"github.com/pakoanalytics/codefactory/orchestrator/internal/remediation"
 	"github.com/pakoanalytics/codefactory/orchestrator/internal/platform"
 	"github.com/pakoanalytics/codefactory/orchestrator/internal/repository"
 )
@@ -37,6 +41,59 @@ type stubStore struct {
 	audits       []*domain.AuditEvent
 	events       []*domain.AuditEvent
 	createdScan  *domain.ScanExecution
+	findings     []*domain.Finding
+	groups       []*domain.FindingGroup
+	finding      *domain.Finding
+	proposals    map[int64]*domain.RemediationProposal
+}
+
+func (s *stubStore) GetFinding(context.Context, int64) (*domain.Finding, error) {
+	if s.finding == nil {
+		return nil, errors.New("not found")
+	}
+	return s.finding, nil
+}
+
+func (s *stubStore) CreateRemediationProposal(_ context.Context, p *domain.RemediationProposal) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.proposals == nil {
+		s.proposals = map[int64]*domain.RemediationProposal{}
+	}
+	id := int64(len(s.proposals) + 1)
+	cp := *p
+	cp.ID = id
+	s.proposals[id] = &cp
+	return id, nil
+}
+
+func (s *stubStore) GetRemediationProposal(_ context.Context, id int64) (*domain.RemediationProposal, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := s.proposals[id]
+	if !ok {
+		return nil, errors.New("not found")
+	}
+	cp := *p
+	return &cp, nil
+}
+
+func (s *stubStore) ListRemediationProposals(context.Context, map[string]interface{}) ([]*domain.RemediationProposal, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []*domain.RemediationProposal
+	for _, p := range s.proposals {
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+func (s *stubStore) UpdateRemediationProposalDecision(_ context.Context, id int64, status, by string, reason *string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.proposals[id]
+	p.Status, p.DecidedBy, p.DecisionReason = status, &by, reason
+	return nil
 }
 
 func (s *stubStore) GetRepository(context.Context, int64) (*domain.Repository, error) {
@@ -126,7 +183,7 @@ func handlerWithStore(req, opt []platform.Checker, store repository.Store) http.
 }
 
 func handlerWithKey(req, opt []platform.Checker, store repository.Store, apiKey string) http.Handler {
-	return New(slog.New(slog.NewTextHandler(io.Discard, nil)), req, opt, time.Second, store, apiKey)
+	return New(slog.New(slog.NewTextHandler(io.Discard, nil)), req, opt, time.Second, store, apiKey, Options{})
 }
 
 func TestHealth(t *testing.T) {
@@ -314,5 +371,224 @@ func TestListAuditEvents(t *testing.T) {
 	rec, body = do(t, h, "GET", "/api/v1/audit-events?limit=5000")
 	if rec.Code != http.StatusBadRequest || body["error"].(map[string]any)["code"] != "invalid_limit" {
 		t.Fatalf("want 400 invalid_limit, got %d %v", rec.Code, body)
+	}
+}
+
+func (s *stubStore) UpdateRepository(_ context.Context, r *domain.Repository) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.repo = r
+	return nil
+}
+
+func (s *stubStore) ListRepositories(context.Context, map[string]interface{}) ([]*domain.Repository, error) {
+	if s.repo == nil {
+		return nil, nil
+	}
+	return []*domain.Repository{s.repo}, nil
+}
+
+func (s *stubStore) ListFindings(context.Context, int64) ([]*domain.Finding, error) {
+	return s.findings, nil
+}
+
+func (s *stubStore) ListFindingGroups(context.Context, int64) ([]*domain.FindingGroup, error) {
+	return s.groups, nil
+}
+
+func (s *stubStore) ListScanExecutions(context.Context, int64) ([]*domain.ScanExecution, error) {
+	return nil, nil
+}
+
+func testCipher(t *testing.T) *crypto.Cipher {
+	t.Helper()
+	c, err := crypto.New(base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func handlerWithOptions(store repository.Store, opts Options) http.Handler {
+	return New(slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil, time.Second, store, testAPIKey, opts)
+}
+
+func TestUpdateRepositoryTokenRequiresEncryptionKey(t *testing.T) {
+	store := &stubStore{repo: &domain.Repository{ID: 1, URL: "https://github.com/a/b", Authorized: true}}
+	rec, _ := doBody(t, handlerWithStore(nil, nil, store), http.MethodPut, "/api/v1/repositories/1", `{"auth_token":"ghp_x"}`)
+	if rec.Code != http.StatusServiceUnavailable || store.repo.AuthorizationToken != "" {
+		t.Fatalf("plaintext credential must not be stored without a key: %d %q", rec.Code, store.repo.AuthorizationToken)
+	}
+}
+
+func TestUpdateRepositoryAuthorizationAndToken(t *testing.T) {
+	store := &stubStore{repo: &domain.Repository{ID: 1, URL: "https://github.com/a/b", Authorized: false, DefaultBranch: "main"}}
+	cipher := testCipher(t)
+	h := handlerWithOptions(store, Options{Cipher: cipher})
+
+	rec, body := doBody(t, h, http.MethodPut, "/api/v1/repositories/1", `{"authorized":true,"auth_token":"ghp_x","default_branch":"develop"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %v", rec.Code, body)
+	}
+	data := body["data"].(map[string]any)
+	if data["authorized"] != true || data["has_token"] != true || data["default_branch"] != "develop" {
+		t.Fatalf("unexpected response: %v", data)
+	}
+	if _, leaked := data["auth_token"]; leaked || strings.Contains(rec.Body.String(), "ghp_x") {
+		t.Fatal("token echoed in response")
+	}
+	if !crypto.IsEncrypted(store.repo.AuthorizationToken) || strings.Contains(store.repo.AuthorizationToken, "ghp_x") {
+		t.Fatalf("token must be encrypted at rest, got %q", store.repo.AuthorizationToken)
+	}
+	if plain, _ := cipher.Decrypt(store.repo.AuthorizationToken); plain != "ghp_x" {
+		t.Fatal("stored token does not decrypt to the original")
+	}
+
+	// Revoking authorization clears the stored credential.
+	rec, body = doBody(t, h, http.MethodPut, "/api/v1/repositories/1", `{"authorized":false}`)
+	if rec.Code != http.StatusOK || store.repo.Authorized || store.repo.AuthorizationToken != "" {
+		t.Fatalf("revoke failed: %d %v token=%q", rec.Code, body, store.repo.AuthorizationToken)
+	}
+}
+
+func TestDashboardMetricsReflectPersistedFindings(t *testing.T) {
+	store := &stubStore{
+		repo: &domain.Repository{ID: 1, Name: "b"},
+		findings: []*domain.Finding{
+			{Severity: "critical", Status: "open"},
+			{Severity: "high", Status: "open"},
+			{Severity: "info", Status: "open"},
+			{Severity: "critical", Status: "remediated"},
+			{Severity: "medium", Status: "false_positive"},
+		},
+		groups: []*domain.FindingGroup{{RiskScore: 80}, {RiskScore: 20}},
+	}
+	rec, body := do(t, handlerWithStore(nil, nil, store), http.MethodGet, "/api/v1/dashboard/metrics")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d", rec.Code)
+	}
+	d := body["data"].(map[string]any)
+	want := map[string]float64{
+		"total_findings": 5, "open_findings": 3, "remediated_findings": 1, "ignored_findings": 1,
+		"findings_critical": 1, "findings_high": 1, "findings_medium": 0, "findings_info": 1, "unique_findings": 2,
+	}
+	for k, v := range want {
+		if d[k] != v {
+			t.Errorf("%s = %v, want %v", k, d[k], v)
+		}
+	}
+}
+
+// evilProvider returns a change to a path outside the finding scope.
+type evilProvider struct{ path string }
+
+func (e evilProvider) Name() string  { return "evil" }
+func (e evilProvider) Model() string { return "x" }
+func (e evilProvider) Propose(context.Context, remediation.Request) (*remediation.Response, error) {
+	return &remediation.Response{Title: "pwn", Files: []remediation.File{{Path: e.path, Content: "owned"}}}, nil
+}
+
+func remediationFixture(t *testing.T, authorized bool, provider remediation.Provider) (*stubStore, http.Handler) {
+	t.Helper()
+	root := t.TempDir()
+	if err := os.WriteFile(root+"/config.py", []byte("DEBUG = True\nSTRIPE_KEY = \"sk_live_abc123\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	line, end := 2, 2
+	store := &stubStore{
+		repo:    &domain.Repository{ID: 1, URL: root, Authorized: authorized},
+		finding: &domain.Finding{ID: 9, RepositoryID: 1, ScanExecutionID: 4, Scanner: "gitleaks", Category: "secret", Severity: "critical", RuleName: "stripe", FilePath: "config.py", StartLine: &line, EndLine: &end, Status: "open"},
+	}
+	ws := func(context.Context, *domain.Repository) (string, func(), error) { return root, func() {}, nil }
+	return store, handlerWithOptions(store, Options{Provider: provider, Workspace: ws})
+}
+
+func TestGenerateProposalRequiresAuthorization(t *testing.T) {
+	_, h := remediationFixture(t, false, remediation.Mock{})
+	rec, body := doBody(t, h, http.MethodPost, "/api/v1/findings/9/remediation-proposals", `{}`)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403, got %d %v", rec.Code, body)
+	}
+}
+
+func TestGenerateProposalRedactsSecretAndLifecycle(t *testing.T) {
+	store, h := remediationFixture(t, true, remediation.Mock{})
+	rec, body := doBody(t, h, http.MethodPost, "/api/v1/findings/9/remediation-proposals", `{"decided_by":"alice"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d %v", rec.Code, body)
+	}
+	d := body["data"].(map[string]any)
+	if d["status"] != "proposed" || d["redacted"] != true {
+		t.Fatalf("unexpected proposal: %v", d)
+	}
+	diff := d["diff"].(string)
+	if strings.Contains(diff, "sk_live_abc123") || strings.Contains(rec.Body.String(), "sk_live_abc123") {
+		t.Fatal("secret value leaked into proposal")
+	}
+	if !strings.Contains(diff, `+STRIPE_KEY = os.environ["STRIPE_KEY"]`) || !strings.Contains(diff, "--- a/config.py") {
+		t.Fatalf("unexpected diff:\n%s", diff)
+	}
+	for _, a := range store.audits {
+		if a.ErrorMessage != nil && strings.Contains(*a.ErrorMessage, "sk_live") {
+			t.Fatal("secret leaked into audit log")
+		}
+	}
+
+	// Lifecycle: approve -> cannot approve again -> reject allowed from approved.
+	rec, body = doBody(t, h, http.MethodPost, "/api/v1/remediation-proposals/1/approve", `{"decided_by":"bob"}`)
+	if rec.Code != http.StatusOK || body["data"].(map[string]any)["status"] != "approved" {
+		t.Fatalf("approve failed: %d %v", rec.Code, body)
+	}
+	if rec, _ = doBody(t, h, http.MethodPost, "/api/v1/remediation-proposals/1/approve", `{}`); rec.Code != http.StatusConflict {
+		t.Fatalf("double approve should conflict, got %d", rec.Code)
+	}
+	rec, body = doBody(t, h, http.MethodPost, "/api/v1/remediation-proposals/1/reject", `{"reason":"not now"}`)
+	if rec.Code != http.StatusOK || body["data"].(map[string]any)["status"] != "rejected" {
+		t.Fatalf("reject failed: %d %v", rec.Code, body)
+	}
+	if rec, _ = doBody(t, h, http.MethodPost, "/api/v1/remediation-proposals/1/approve", `{}`); rec.Code != http.StatusConflict {
+		t.Fatal("rejected proposal must not be approvable")
+	}
+	// Approval never touched the repository.
+	raw, _ := os.ReadFile(store.repo.URL + "/config.py")
+	if !strings.Contains(string(raw), "sk_live_abc123") {
+		t.Fatal("original repository was modified")
+	}
+	types := strings.Join(store.auditTypes(), ",")
+	for _, want := range []string{"remediation_proposed", "remediation_approved", "remediation_rejected"} {
+		if !strings.Contains(types, want) {
+			t.Fatalf("missing audit %s in %s", want, types)
+		}
+	}
+}
+
+func TestGenerateProposalRejectsUnsafePaths(t *testing.T) {
+	for _, bad := range []string{"../../etc/passwd", "/etc/passwd", ".git/config", "other.py"} {
+		store, h := remediationFixture(t, true, evilProvider{path: bad})
+		rec, body := doBody(t, h, http.MethodPost, "/api/v1/findings/9/remediation-proposals", `{}`)
+		d := body["data"].(map[string]any)
+		if rec.Code != http.StatusCreated || d["status"] != "failed" || d["diff"] != "" {
+			t.Fatalf("%s: expected failed proposal without diff, got %d %v", bad, rec.Code, d)
+		}
+		if _, err := os.Stat(store.repo.URL + "/" + bad); err == nil && bad == "other.py" {
+			t.Fatal("unsafe file written")
+		}
+	}
+}
+
+func TestGenerateProposalUnsupportedAndNotOpen(t *testing.T) {
+	store, h := remediationFixture(t, true, remediation.Mock{})
+	store.finding.Category = "code-quality"
+	rec, body := doBody(t, h, http.MethodPost, "/api/v1/findings/9/remediation-proposals", `{}`)
+	if rec.Code != http.StatusCreated || body["data"].(map[string]any)["status"] != "unsupported" {
+		t.Fatalf("expected unsupported proposal, got %d %v", rec.Code, body)
+	}
+	store.finding.Status = "remediated"
+	if rec, _ = doBody(t, h, http.MethodPost, "/api/v1/findings/9/remediation-proposals", `{}`); rec.Code != http.StatusConflict {
+		t.Fatalf("non-open finding should be rejected, got %d", rec.Code)
+	}
+	_, h = remediationFixture(t, true, nil)
+	if rec, _ = doBody(t, h, http.MethodPost, "/api/v1/findings/9/remediation-proposals", `{}`); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("missing provider should be 503, got %d", rec.Code)
 	}
 }

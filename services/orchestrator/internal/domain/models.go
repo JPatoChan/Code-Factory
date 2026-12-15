@@ -57,6 +57,55 @@ type Finding struct {
 	RemediationAdvice     *string
 	Status                string // open, remediated, false_positive, ignored, suppressed
 	StatusChangedAt       *time.Time
+	RiskScore             int      // heuristic 0-100, see internal/risk
+	CVSSScore             *float64 // standardized CVSS base score, when reported
+	FindingGroupID        *int64   // deduplication group membership
+}
+
+// FindingGroup represents one unique vulnerability deduplicated across scans
+// and scanners. Original findings are preserved and linked via FindingGroupID.
+type FindingGroup struct {
+	ID              int64
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+	RepositoryID    int64
+	Fingerprint     string
+	Scanner         string // comma-joined distinct detection sources
+	Category        string
+	RuleID          *string
+	RuleName        string
+	FilePath        string
+	StartLine       *int
+	Severity        string
+	RiskScore       int
+	FirstSeenAt     time.Time
+	LastSeenAt      time.Time
+	OccurrenceCount int
+	Status          string
+}
+
+// RemediationProposal is a reviewable, LLM-assisted patch for one finding.
+// Proposals are persisted only; approval never touches the repository.
+type RemediationProposal struct {
+	ID              int64
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+	RepositoryID    int64
+	FindingID       int64
+	ScanExecutionID *int64
+	Provider        string
+	Model           *string
+	Status          string // proposed, approved, rejected, failed, unsupported
+	Title           string
+	Explanation     string
+	Diff            string // unified diff, secret values redacted
+	AffectedFiles   []string
+	Redacted        bool
+	ErrorMessage    *string
+	RequestedBy     string
+	DecidedBy       *string
+	DecidedAt       *time.Time
+	DecisionReason  *string
 }
 
 // RemediationJob represents an attempt to fix a finding.

@@ -27,6 +27,28 @@ type TrivyVuln struct {
 	Description      string   `json:"Description"`
 	FixedVersion     string   `json:"FixedVersion"`
 	References       []string `json:"References"`
+	CVSS             map[string]struct {
+		V3Score float64 `json:"V3Score"`
+		V2Score float64 `json:"V2Score"`
+	} `json:"CVSS"`
+}
+
+// cvssScore returns the highest reported CVSS base score, preferring v3.
+func (v TrivyVuln) cvssScore() *float64 {
+	var best float64
+	for _, c := range v.CVSS {
+		s := c.V3Score
+		if s == 0 {
+			s = c.V2Score
+		}
+		if s > best {
+			best = s
+		}
+	}
+	if best == 0 {
+		return nil
+	}
+	return &best
 }
 
 // TrivyMisconf represents a misconfiguration issue from Trivy.
@@ -96,6 +118,7 @@ func (t *Trivy) Scan(ctx context.Context, repoPath string) ([]Finding, error) {
 	
 	// Process vulnerabilities
 	for _, artifact := range result.Results {
+		path := RelPath(repoPath, artifact.Name)
 		for _, vuln := range artifact.Vulnerabilities {
 			severity := normalizeSeverity(vuln.Severity)
 			finding := Finding{
@@ -104,10 +127,11 @@ func (t *Trivy) Scan(ctx context.Context, repoPath string) ([]Finding, error) {
 				Category:          "dependency",
 				RuleID:            vuln.VulnerabilityID,
 				RuleName:          vuln.Title,
-				FilePath:          artifact.Name,
+				FilePath:          path,
 				StartLine:         1,
 				Description:       vuln.Description,
 				RemediationAdvice: fmt.Sprintf("Update %s to version %s or later", vuln.PkgName, vuln.FixedVersion),
+				CVSS:              vuln.cvssScore(),
 			}
 			findings = append(findings, finding)
 		}
@@ -126,12 +150,12 @@ func (t *Trivy) Scan(ctx context.Context, repoPath string) ([]Finding, error) {
 			}
 			
 			finding := Finding{
-				ExternalID:        fmt.Sprintf("trivy_%s_%s_%d", misconf.ID, artifact.Name, startLine),
+				ExternalID:        fmt.Sprintf("trivy_%s_%s_%d", misconf.ID, path, startLine),
 				Severity:          severity,
 				Category:          "misconfiguration",
 				RuleID:            misconf.ID,
 				RuleName:          misconf.Title,
-				FilePath:          artifact.Name,
+				FilePath:          path,
 				StartLine:         startLine,
 				EndLine:           &endLine,
 				Description:       misconf.Message,

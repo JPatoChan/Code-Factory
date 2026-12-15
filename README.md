@@ -242,6 +242,23 @@ go test ./...
 - Isolated execution as a design objective
 - Clear distinction between demonstration and real security data
 
+## Risk Scoring
+
+Each finding receives a deterministic, heuristic risk score (0–100), computed in the orchestrator (`internal/risk`) with no AI or external API dependencies. It is distinct from the standardized CVSS base score, which is stored and displayed separately when a scanner reports one.
+
+```text
+risk = clamp(round(0.7·S + 3.0·C) + Wcat + Wcred, 0, 100)
+```
+
+| Term | Meaning |
+|---|---|
+| S | Severity base: critical 90, high 70, medium 45, low 20, info 5, unknown 30 |
+| C | CVSS base score (0–10) when reported; defaults to S/10 (neutral) when missing |
+| Wcat | Category weight: secret +8, vulnerability +4, dependency/misconfiguration 0, code-quality −8 |
+| Wcred | Secrets only: high-impact credential classes (payment, cloud, VCS, private keys) +7, other secrets +3 |
+
+Repository risk score = `round(0.8·max + 0.2·avgTop10)` over finding scores — the worst finding dominates, while density of severe findings raises it, without relying on raw counts. Scores are persisted, exposed via the findings and dashboard APIs, backfilled on startup for pre-existing findings, and used as the default sort on the findings page.
+
 ## Development Roadmap
 
 ### Foundation

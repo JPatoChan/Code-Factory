@@ -3,9 +3,12 @@ package scanner
 import (
 	"context"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/pakoanalytics/codefactory/orchestrator/internal/domain"
+	"github.com/pakoanalytics/codefactory/orchestrator/internal/risk"
 )
 
 // Result represents the output from a scanner execution.
@@ -27,6 +30,23 @@ type Finding struct {
 	EndLine           *int
 	Description       string
 	RemediationAdvice string
+	CVSS              *float64 // standardized CVSS base score, when reported
+}
+
+// RelPath normalizes a scanner-reported file path to a repository-relative,
+// forward-slash form so all scanners report comparable locations.
+func RelPath(repoPath, p string) string {
+	if p == "" {
+		return p
+	}
+	if filepath.IsAbs(p) {
+		if rel, err := filepath.Rel(repoPath, p); err == nil && !strings.HasPrefix(rel, "..") {
+			p = rel
+		}
+	}
+	p = filepath.ToSlash(p)
+	p = strings.TrimPrefix(p, "./")
+	return strings.TrimPrefix(p, "/")
 }
 
 // Scanner defines the interface for a security scanner.
@@ -91,16 +111,27 @@ func PersistFindings(ctx context.Context, findings []Finding, scanExecutionID, r
 			Description:       &f.Description,
 			RemediationAdvice: &f.RemediationAdvice,
 			Status:            "open",
+			RiskScore:         risk.Score(f.Severity, f.Category, f.RuleID, f.CVSS),
+			CVSSScore:         f.CVSS,
 		}
 		
 		var id int64
 		var err error
 		
 		if existing != nil {
-			// Update existing finding
+			// Update existing finding, preserving triage decisions and any
+			// previously recorded CVSS score the rescan did not report.
 			domainFinding.ID = existing.ID
 			domainFinding.CreatedAt = existing.CreatedAt
 			domainFinding.UpdatedAt = time.Now()
+			switch existing.Status {
+			case "ignored", "suppressed", "false_positive":
+				domainFinding.Status = existing.Status
+			}
+			if domainFinding.CVSSScore == nil && existing.CVSSScore != nil {
+				domainFinding.CVSSScore = existing.CVSSScore
+				domainFinding.RiskScore = risk.Score(f.Severity, f.Category, f.RuleID, existing.CVSSScore)
+			}
 			err = store.UpdateFinding(ctx, domainFinding)
 			id = existing.ID
 		} else {
