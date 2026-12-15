@@ -16,8 +16,8 @@ import (
 
 	"github.com/pakoanalytics/codefactory/orchestrator/internal/crypto"
 	"github.com/pakoanalytics/codefactory/orchestrator/internal/domain"
-	"github.com/pakoanalytics/codefactory/orchestrator/internal/remediation"
 	"github.com/pakoanalytics/codefactory/orchestrator/internal/platform"
+	"github.com/pakoanalytics/codefactory/orchestrator/internal/remediation"
 	"github.com/pakoanalytics/codefactory/orchestrator/internal/repository"
 	"github.com/pakoanalytics/codefactory/orchestrator/internal/risk"
 	"github.com/pakoanalytics/codefactory/orchestrator/internal/service"
@@ -61,6 +61,11 @@ type Options struct {
 	Cipher    *crypto.Cipher       // credential encryption; nil disables storing new tokens
 	Provider  remediation.Provider // nil disables proposal generation
 	Workspace service.Workspace    // override repository checkout (tests)
+	// Validation overrides validation/PR collaborators; nil uses real
+	// scanners, the docker sandbox, git, and the GitHub API.
+	Validation            *service.ValidationDeps
+	GitHubAPIURL          string
+	ValidationTestTimeout time.Duration
 }
 
 func New(log *slog.Logger, required, optional []platform.Checker, timeout time.Duration, store repository.Store, apiKey string, opts Options) http.Handler {
@@ -68,6 +73,10 @@ func New(log *slog.Logger, required, optional []platform.Checker, timeout time.D
 	ws := opts.Workspace
 	if ws == nil {
 		ws = scans.PrepareWorkspace
+	}
+	deps := service.DefaultValidationDeps(opts.Cipher, opts.ValidationTestTimeout, opts.GitHubAPIURL)
+	if opts.Validation != nil {
+		deps = *opts.Validation
 	}
 	s := &Server{
 		log:      log,
@@ -77,7 +86,7 @@ func New(log *slog.Logger, required, optional []platform.Checker, timeout time.D
 		store:    store,
 		repos:    service.NewRepositoriesService(log, store, opts.Cipher),
 		scans:    scans,
-		fixes:    service.NewRemediationService(log, store, opts.Provider, ws),
+		fixes:    service.NewRemediationService(log, store, opts.Provider, ws, deps),
 		apiKey:   apiKey,
 	}
 	mux := http.NewServeMux()
@@ -112,6 +121,9 @@ func New(log *slog.Logger, required, optional []platform.Checker, timeout time.D
 	mux.HandleFunc("GET /api/v1/remediation-proposals/{id}", s.getProposal)
 	mux.HandleFunc("POST /api/v1/remediation-proposals/{id}/approve", s.approveProposal)
 	mux.HandleFunc("POST /api/v1/remediation-proposals/{id}/reject", s.rejectProposal)
+	mux.HandleFunc("POST /api/v1/remediation-proposals/{id}/validate", s.validateProposal)
+	mux.HandleFunc("GET /api/v1/remediation-proposals/{id}/validations", s.listValidations)
+	mux.HandleFunc("POST /api/v1/remediation-proposals/{id}/pull-request", s.createPullRequest)
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "resource not found")
@@ -822,6 +834,10 @@ type proposalResponse struct {
 	DecidedBy       *string   `json:"decided_by,omitempty"`
 	DecidedAt       *string   `json:"decided_at,omitempty"`
 	DecisionReason  *string   `json:"decision_reason,omitempty"`
+	SourceCommit    string    `json:"source_commit"`
+	PRURL           *string   `json:"pr_url,omitempty"`
+	PRNumber        *int      `json:"pr_number,omitempty"`
+	PRBranch        *string   `json:"pr_branch,omitempty"`
 	CreatedAt       time.Time `json:"created_at"`
 	UpdatedAt       time.Time `json:"updated_at"`
 }
@@ -832,6 +848,7 @@ func toProposalResponse(p *domain.RemediationProposal) proposalResponse {
 		Provider: p.Provider, Model: p.Model, Status: p.Status, Title: p.Title, Explanation: p.Explanation,
 		Diff: p.Diff, AffectedFiles: p.AffectedFiles, Redacted: p.Redacted, ErrorMessage: p.ErrorMessage,
 		RequestedBy: p.RequestedBy, DecidedBy: p.DecidedBy, DecisionReason: p.DecisionReason,
+		SourceCommit: p.SourceCommit, PRURL: p.PRURL, PRNumber: p.PRNumber, PRBranch: p.PRBranch,
 		CreatedAt: p.CreatedAt, UpdatedAt: p.UpdatedAt,
 	}
 	if r.AffectedFiles == nil {
@@ -861,6 +878,16 @@ func (s *Server) writeProposalError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "finding_not_open", "only open findings can be remediated")
 	case errors.Is(err, service.ErrProviderUnavailable):
 		writeError(w, http.StatusServiceUnavailable, "provider_unavailable", "remediation provider is not configured")
+	case errors.Is(err, service.ErrStaleProposal):
+		writeError(w, http.StatusConflict, "stale_proposal", err.Error())
+	case errors.Is(err, service.ErrValidationRequired):
+		writeError(w, http.StatusConflict, "validation_required", err.Error())
+	case errors.Is(err, service.ErrExplicitAuthorization):
+		writeError(w, http.StatusForbidden, "authorization_required", err.Error())
+	case errors.Is(err, service.ErrNoCredential):
+		writeError(w, http.StatusPreconditionFailed, "credential_required", err.Error())
+	case errors.Is(err, service.ErrUnsupportedHost), errors.Is(err, service.ErrDefaultBranchForbidden):
+		writeError(w, http.StatusUnprocessableEntity, "unsupported", err.Error())
 	default:
 		writeError(w, http.StatusBadRequest, "remediation_failed", err.Error())
 	}
@@ -958,4 +985,98 @@ func (s *Server) decideProposal(w http.ResponseWriter, r *http.Request, approve 
 		return
 	}
 	writeJSON(w, http.StatusOK, envelope{Data: toProposalResponse(p)})
+}
+
+type validationResponse struct {
+	ID               int64     `json:"id"`
+	ProposalID       int64     `json:"proposal_id"`
+	Status           string    `json:"status"`
+	SourceCommit     string    `json:"source_commit"`
+	ObservedCommit   string    `json:"observed_commit"`
+	PatchApplied     bool      `json:"patch_applied"`
+	TargetResolved   bool      `json:"target_resolved"`
+	NewFindingsCount int       `json:"new_findings_count"`
+	NewFindings      []string  `json:"new_findings"`
+	Scanner          string    `json:"scanner"`
+	TestsStatus      string    `json:"tests_status"`
+	TestsOutput      string    `json:"tests_output"`
+	ErrorMessage     *string   `json:"error_message,omitempty"`
+	RequestedBy      string    `json:"requested_by"`
+	StartedAt        time.Time `json:"started_at"`
+	CompletedAt      *string   `json:"completed_at,omitempty"`
+}
+
+func toValidationResponse(v *domain.ProposalValidation) validationResponse {
+	r := validationResponse{
+		ID: v.ID, ProposalID: v.ProposalID, Status: v.Status, SourceCommit: v.SourceCommit, ObservedCommit: v.ObservedCommit,
+		PatchApplied: v.PatchApplied, TargetResolved: v.TargetResolved, NewFindingsCount: v.NewFindingsCount, NewFindings: v.NewFindings,
+		Scanner: v.Scanner, TestsStatus: v.TestsStatus, TestsOutput: v.TestsOutput, ErrorMessage: v.ErrorMessage, RequestedBy: v.RequestedBy, StartedAt: v.StartedAt,
+	}
+	if r.NewFindings == nil {
+		r.NewFindings = []string{}
+	}
+	if v.CompletedAt != nil {
+		t := v.CompletedAt.Format(time.RFC3339)
+		r.CompletedAt = &t
+	}
+	return r
+}
+
+type pullRequestRequest struct {
+	DecidedBy  string `json:"decided_by"`
+	Authorized bool   `json:"authorized"` // explicit human authorization to open a PR
+}
+
+func (s *Server) validateProposal(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "invalid proposal ID")
+		return
+	}
+	var req decisionRequest
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&req)
+	}
+	v, err := s.fixes.Validate(r.Context(), id, req.DecidedBy)
+	if err != nil {
+		s.writeProposalError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, envelope{Data: toValidationResponse(v)})
+}
+
+func (s *Server) listValidations(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "invalid proposal ID")
+		return
+	}
+	vals, err := s.store.ListProposalValidations(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "list_failed", "failed to list validations")
+		return
+	}
+	out := make([]validationResponse, 0, len(vals))
+	for _, v := range vals {
+		out = append(out, toValidationResponse(v))
+	}
+	writeJSON(w, http.StatusOK, envelope{Data: out})
+}
+
+func (s *Server) createPullRequest(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "invalid proposal ID")
+		return
+	}
+	var req pullRequestRequest
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&req)
+	}
+	p, err := s.fixes.CreatePullRequest(r.Context(), id, req.DecidedBy, req.Authorized)
+	if err != nil {
+		s.writeProposalError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, envelope{Data: toProposalResponse(p)})
 }

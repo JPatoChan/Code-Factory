@@ -84,3 +84,57 @@ func TestPromptNeverContainsRawSecretAfterRedaction(t *testing.T) {
 		t.Fatal("prompt leaked secret")
 	}
 }
+
+func TestApplyPatchReplaysRedactionAndRejectsLeftovers(t *testing.T) {
+	root := t.TempDir()
+	orig := "A = 1\nKEY = \"sk_live_1\"\nB = 2\n"
+	_ = os.WriteFile(filepath.Join(root, "k.py"), []byte(orig), 0o644)
+	masked, _ := RedactLines(orig, 2, 2)
+	good := UnifiedDiff("k.py", masked, "A = 1\nKEY = os.environ[\"KEY\"]\nB = 2\n")
+	if err := ApplyPatch(context.Background(), root, good, &Redaction{Path: "k.py", Start: 2, End: 2}); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	after, _ := os.ReadFile(filepath.Join(root, "k.py"))
+	if strings.Contains(string(after), "sk_live") || !strings.Contains(string(after), "os.environ") {
+		t.Fatalf("unexpected result: %s", after)
+	}
+	// A patch that does not touch the masked line must be rejected.
+	_ = os.WriteFile(filepath.Join(root, "k.py"), []byte(orig), 0o644)
+	lazy := UnifiedDiff("k.py", masked, strings.Replace(masked, "B = 2", "B = 3", 1))
+	if err := ApplyPatch(context.Background(), root, lazy, &Redaction{Path: "k.py", Start: 2, End: 2}); err == nil {
+		t.Fatal("patch leaving redaction placeholders was accepted")
+	}
+	if err := ApplyPatch(context.Background(), root, "garbage", nil); err == nil {
+		t.Fatal("invalid patch accepted")
+	}
+}
+
+func TestRevisionIsStableAndContentSensitive(t *testing.T) {
+	root := t.TempDir()
+	_ = os.WriteFile(filepath.Join(root, "f"), []byte("one"), 0o644)
+	a := Revision(context.Background(), root, []string{"f"})
+	if a != Revision(context.Background(), root, []string{"f"}) || !strings.HasPrefix(a, "sha256:") {
+		t.Fatal("revision not stable for non-git workspace")
+	}
+	_ = os.WriteFile(filepath.Join(root, "f"), []byte("two"), 0o644)
+	if a == Revision(context.Background(), root, []string{"f"}) {
+		t.Fatal("revision did not change with content")
+	}
+}
+
+func TestDetectTestPlanAndSandboxSkipsWithoutRuntime(t *testing.T) {
+	root := t.TempDir()
+	if _, ok := DetectTestPlan(root); ok {
+		t.Fatal("empty repo should have no test plan")
+	}
+	_ = os.WriteFile(filepath.Join(root, "go.mod"), []byte("module x\n"), 0o644)
+	plan, ok := DetectTestPlan(root)
+	if !ok || plan.Command != "go test ./..." {
+		t.Fatalf("unexpected plan %+v", plan)
+	}
+	t.Setenv("PATH", t.TempDir()) // no docker on PATH -> must skip, never run unsandboxed
+	res := RunTestsIsolated(context.Background(), root, SandboxOptions{})
+	if res.Status != "skipped" {
+		t.Fatalf("expected skipped without sandbox runtime, got %+v", res)
+	}
+}

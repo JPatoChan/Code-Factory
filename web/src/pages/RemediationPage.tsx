@@ -8,7 +8,7 @@ export interface Proposal {
   finding_id: number;
   provider: string;
   model?: string;
-  status: "proposed" | "approved" | "rejected" | "failed" | "unsupported";
+  status: "proposed" | "approved" | "rejected" | "failed" | "unsupported" | "validating" | "validated" | "validation_failed" | "pr_created";
   title: string;
   explanation: string;
   diff: string;
@@ -19,7 +19,29 @@ export interface Proposal {
   decided_by?: string;
   decided_at?: string;
   decision_reason?: string;
+  source_commit?: string;
+  pr_url?: string;
+  pr_number?: number;
+  pr_branch?: string;
   created_at: string;
+}
+
+export interface Validation {
+  id: number;
+  proposal_id: number;
+  status: "running" | "passed" | "failed" | "stale" | "error";
+  source_commit: string;
+  observed_commit: string;
+  patch_applied: boolean;
+  target_resolved: boolean;
+  new_findings_count: number;
+  new_findings: string[];
+  scanner: string;
+  tests_status: string;
+  tests_output: string;
+  error_message?: string;
+  started_at: string;
+  completed_at?: string;
 }
 
 interface ApiResponse<T> {
@@ -33,7 +55,38 @@ const statusColors: Record<Proposal["status"], string> = {
   rejected: "#6b7280",
   failed: "#ef4444",
   unsupported: "#f59e0b",
+  validating: "#8b5cf6",
+  validated: "#059669",
+  validation_failed: "#dc2626",
+  pr_created: "#0ea5e9",
 };
+
+function ValidationSummary({ v }: { v: Validation }) {
+  const ok = (b: boolean) => (b ? "✓" : "✗");
+  const color = v.status === "passed" ? "#86efac" : v.status === "running" ? "#c4b5fd" : "#fca5a5";
+  return (
+    <div style={{ fontSize: "0.8rem", border: "1px solid #30414c", borderRadius: "6px", padding: "0.5rem 0.75rem", marginBottom: "0.5rem" }}>
+      <div style={{ color, fontWeight: 600, textTransform: "uppercase" }}>Validation #{v.id}: {v.status}</div>
+      <div style={{ color: "#a8b5c2" }}>
+        {ok(v.patch_applied)} patch applied · {ok(v.target_resolved)} finding resolved ({v.scanner} re-scan) ·{" "}
+        {v.new_findings_count} new finding{v.new_findings_count === 1 ? "" : "s"} · tests: {v.tests_status}
+        {v.observed_commit ? ` · revision ${v.observed_commit.slice(0, 12)}` : ""}
+      </div>
+      {(v.new_findings ?? []).length > 0 && (
+        <ul style={{ margin: "0.25rem 0 0 1rem", color: "#fca5a5" }}>
+          {(v.new_findings ?? []).map((f) => <li key={f}>{f}</li>)}
+        </ul>
+      )}
+      {v.error_message && <div style={{ color: "#fca5a5" }}>{v.error_message}</div>}
+      {v.tests_output && (
+        <details style={{ marginTop: "0.25rem" }}>
+          <summary style={{ cursor: "pointer", color: "#a8b5c2" }}>Test output</summary>
+          <pre style={{ whiteSpace: "pre-wrap", fontSize: "0.75rem", maxHeight: "12rem", overflow: "auto" }}>{v.tests_output}</pre>
+        </details>
+      )}
+    </div>
+  );
+}
 
 export function DiffView({ diff }: { diff: string }) {
   if (!diff) return <p style={{ color: "#a8b5c2" }}>No patch generated.</p>;
@@ -78,6 +131,57 @@ export function RemediationPage() {
 
   const [reload, setReload] = useState(0);
   const refresh = () => setReload((n) => n + 1);
+  const [validations, setValidations] = useState<Record<number, Validation[]>>({});
+
+  const loadValidations = async (id: number) => {
+    const res = await fetch(`/api/v1/remediation-proposals/${id}/validations`);
+    const body: ApiResponse<Validation[]> = await res.json();
+    if (res.ok && Array.isArray(body.data)) {
+      const runs = body.data.filter((v) => typeof v.status === "string" && "patch_applied" in v);
+      setValidations((prev) => ({ ...prev, [id]: runs }));
+    }
+  };
+
+  const validate = async (id: number) => {
+    try {
+      setBusyId(id);
+      setError(null);
+      const res = await fetch(`/api/v1/remediation-proposals/${id}/validate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ decided_by: "reviewer" }),
+      });
+      const body: ApiResponse<Validation> = await res.json();
+      if (!res.ok || body.error) throw new Error(body.error?.message || "Validation failed to run");
+      setExpanded(id);
+      await loadValidations(id);
+      refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Validation failed to run");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const openPullRequest = async (p: Proposal) => {
+    if (!window.confirm(`Push branch codefactory/fix-${p.finding_id}-${p.id} and open a pull request? The PR will not be merged automatically.`)) return;
+    try {
+      setBusyId(p.id);
+      setError(null);
+      const res = await fetch(`/api/v1/remediation-proposals/${p.id}/pull-request`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ decided_by: "reviewer", authorized: true }),
+      });
+      const body: ApiResponse<Proposal> = await res.json();
+      if (!res.ok || body.error) throw new Error(body.error?.message || "Failed to create pull request");
+      refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to create pull request");
+    } finally {
+      setBusyId(null);
+    }
+  };
 
   useEffect(() => {
     let active = true;
@@ -128,7 +232,7 @@ export function RemediationPage() {
     <>
       <PageHeader
         title="Remediation"
-        description="LLM-assisted fix proposals for findings in authorized repositories. Approval records a reviewer decision only; nothing is applied to the repository."
+        description="LLM-assisted fix proposals for findings in authorized repositories. Approve, validate in a disposable sandbox, then open a pull request — nothing is merged automatically."
       />
 
       {error && (
@@ -192,13 +296,35 @@ export function RemediationPage() {
                   )}
                 </div>
                 <div style={{ display: "flex", gap: "0.5rem", flexShrink: 0 }}>
-                  <Button onClick={() => setExpanded(expanded === p.id ? null : p.id)} aria-expanded={expanded === p.id}>
-                    {expanded === p.id ? "Hide diff" : "View diff"}
+                  <Button
+                    onClick={() => {
+                      const next = expanded === p.id ? null : p.id;
+                      setExpanded(next);
+                      if (next !== null && !validations[p.id]) void loadValidations(p.id);
+                    }}
+                    aria-expanded={expanded === p.id}
+                  >
+                    {expanded === p.id ? "Hide details" : "View details"}
                   </Button>
                   {p.status === "proposed" && (
                     <Button variant="primary" onClick={() => void decide(p.id, "approve")} disabled={busyId === p.id}>
                       Approve
                     </Button>
+                  )}
+                  {(p.status === "approved" || p.status === "validation_failed" || p.status === "validated") && (
+                    <Button variant="primary" onClick={() => void validate(p.id)} disabled={busyId === p.id}>
+                      {busyId === p.id ? "Validating…" : p.status === "validated" ? "Re-validate" : "Validate"}
+                    </Button>
+                  )}
+                  {p.status === "validated" && (
+                    <Button variant="primary" onClick={() => void openPullRequest(p)} disabled={busyId === p.id}>
+                      Create pull request
+                    </Button>
+                  )}
+                  {p.pr_url && (
+                    <a href={p.pr_url} target="_blank" rel="noreferrer" className="btn btn-secondary">
+                      PR #{p.pr_number}
+                    </a>
                   )}
                   {(p.status === "proposed" || p.status === "approved") && (
                     <Button onClick={() => void decide(p.id, "reject")} disabled={busyId === p.id} style={{ color: "#fca5a5" }}>
@@ -209,6 +335,14 @@ export function RemediationPage() {
               </div>
               {expanded === p.id && (
                 <div style={{ marginTop: "0.75rem" }}>
+                  {(validations[p.id] ?? []).length > 0 && (
+                    <>
+                      <strong>Validation runs</strong>
+                      <div style={{ marginTop: "0.35rem" }}>
+                        {(validations[p.id] ?? []).map((v) => <ValidationSummary key={v.id} v={v} />)}
+                      </div>
+                    </>
+                  )}
                   {p.explanation && (
                     <>
                       <strong>Explanation</strong>

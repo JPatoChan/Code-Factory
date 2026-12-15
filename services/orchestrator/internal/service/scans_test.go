@@ -14,9 +14,9 @@ func TestCloneTokenRequiresAuthorization(t *testing.T) {
 	if got, _ := cloneToken(&domain.Repository{Authorized: false, AuthorizationToken: "repo-token"}, nil); got != "" {
 		t.Fatalf("unauthorized repository must not receive credentials, got %q", got)
 	}
-	// Legacy plaintext remains usable without a key.
-	if got, err := cloneToken(&domain.Repository{Authorized: true, AuthorizationToken: "repo-token"}, nil); got != "repo-token" || err != nil {
-		t.Fatalf("repository token should take precedence, got %q (%v)", got, err)
+	// Plaintext credentials are never usable, with or without a key.
+	if got, err := cloneToken(&domain.Repository{Authorized: true, AuthorizationToken: "repo-token"}, nil); err == nil || got != "" {
+		t.Fatalf("plaintext token must be rejected, got %q (%v)", got, err)
 	}
 	if got, _ := cloneToken(&domain.Repository{Authorized: true}, nil); got != "env-token" {
 		t.Fatalf("expected GITHUB_TOKEN fallback, got %q", got)

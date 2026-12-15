@@ -53,6 +53,9 @@ services:
       REMEDIATION_LLM_URL: ${REMEDIATION_LLM_URL:-}
       REMEDIATION_LLM_API_KEY: ${REMEDIATION_LLM_API_KEY:-}
       REMEDIATION_LLM_MODEL: ${REMEDIATION_LLM_MODEL:-gpt-4o-mini}
+      # Patch validation: isolated test-run limit; GitHub API for PR creation.
+      VALIDATION_TEST_TIMEOUT: ${VALIDATION_TEST_TIMEOUT:-10m}
+      GITHUB_API_URL: ${GITHUB_API_URL:-https://api.github.com}
     ports: ["127.0.0.1:8080:8080"]
     depends_on:
       postgres: { condition: service_healthy }

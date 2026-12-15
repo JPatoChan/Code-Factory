@@ -6,7 +6,9 @@ import (
 	"testing"
 )
 
-func testKey() string { return base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef")) }
+func testKey() string {
+	return base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+}
 
 func TestRoundTripAndTamperDetection(t *testing.T) {
 	c, err := New(testKey())
@@ -37,8 +39,12 @@ func TestRoundTripAndTamperDetection(t *testing.T) {
 
 func TestLegacyPlaintextAndMissingKey(t *testing.T) {
 	var nilCipher *Cipher
-	if v, err := nilCipher.Decrypt("legacy-token"); err != nil || v != "legacy-token" {
-		t.Fatalf("legacy plaintext must remain readable: %q %v", v, err)
+	if _, err := nilCipher.Decrypt("legacy-token"); err != ErrPlaintext {
+		t.Fatalf("plaintext must never be usable as a credential, got %v", err)
+	}
+	c, _ := New(testKey())
+	if _, err := c.Decrypt("legacy-token"); err != ErrPlaintext {
+		t.Fatalf("plaintext must be rejected even with a key, got %v", err)
 	}
 	if _, err := nilCipher.Encrypt("x"); err != ErrNoKey {
 		t.Fatalf("expected ErrNoKey, got %v", err)

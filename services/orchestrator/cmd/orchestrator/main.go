@@ -88,7 +88,7 @@ func run() error {
 
 	srv := &http.Server{
 		Addr:              cfg.Addr,
-		Handler:           api.New(log, []platform.Checker{pg, rd}, []platform.Checker{remediationSvc}, cfg.ProbeTimeout, store, cfg.APIKey, api.Options{Cipher: cipher, Provider: provider}),
+		Handler:           api.New(log, []platform.Checker{pg, rd}, []platform.Checker{remediationSvc}, cfg.ProbeTimeout, store, cfg.APIKey, api.Options{Cipher: cipher, Provider: provider, GitHubAPIURL: cfg.GitHubAPIURL, ValidationTestTimeout: cfg.ValidationTestTimeout}),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	errc := make(chan error, 1)

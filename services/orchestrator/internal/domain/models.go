@@ -106,6 +106,34 @@ type RemediationProposal struct {
 	DecidedBy       *string
 	DecidedAt       *time.Time
 	DecisionReason  *string
+	SourceCommit    string // repository revision the diff was generated against
+	PRURL           *string
+	PRNumber        *int
+	PRBranch        *string
+}
+
+// ProposalValidation records one disposable-workspace verification of an
+// approved proposal: patch application, targeted re-scan, and isolated tests.
+type ProposalValidation struct {
+	ID               int64
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
+	ProposalID       int64
+	RepositoryID     int64
+	Status           string // running, passed, failed, stale, error
+	SourceCommit     string
+	ObservedCommit   string
+	PatchApplied     bool
+	TargetResolved   bool
+	NewFindingsCount int
+	NewFindings      []string
+	Scanner          string
+	TestsStatus      string // skipped, passed, failed, timeout, error
+	TestsOutput      string
+	ErrorMessage     *string
+	RequestedBy      string
+	StartedAt        time.Time
+	CompletedAt      *time.Time
 }
 
 // RemediationJob represents an attempt to fix a finding.

@@ -10,8 +10,9 @@ import (
 )
 
 // MigrateCredentials re-encrypts any legacy plaintext repository credentials
-// using the configured key. Without a key it only reports how many remain in
-// plaintext; credentials are never dropped.
+// using the configured key. Plaintext credentials are never used at runtime,
+// so starting without a key while plaintext credentials exist is refused
+// rather than silently dropping or exposing them.
 func MigrateCredentials(ctx context.Context, log *slog.Logger, store repository.Store, c *crypto.Cipher) error {
 	repos, err := store.ListRepositories(ctx, nil)
 	if err != nil {
@@ -40,7 +41,7 @@ func MigrateCredentials(ctx context.Context, log *slog.Logger, store repository.
 		log.InfoContext(ctx, "repository credentials encrypted at rest", "migrated", migrated)
 	}
 	if plaintext > 0 {
-		log.WarnContext(ctx, "repository credentials stored in plaintext; set CREDENTIAL_ENCRYPTION_KEY to encrypt them", "count", plaintext)
+		return fmt.Errorf("%d repository credential(s) are stored in plaintext; set CREDENTIAL_ENCRYPTION_KEY so they can be encrypted at startup", plaintext)
 	}
 	return nil
 }

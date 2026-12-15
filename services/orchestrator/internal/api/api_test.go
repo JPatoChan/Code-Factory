@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -17,9 +19,11 @@ import (
 
 	"github.com/pakoanalytics/codefactory/orchestrator/internal/crypto"
 	"github.com/pakoanalytics/codefactory/orchestrator/internal/domain"
-	"github.com/pakoanalytics/codefactory/orchestrator/internal/remediation"
 	"github.com/pakoanalytics/codefactory/orchestrator/internal/platform"
+	"github.com/pakoanalytics/codefactory/orchestrator/internal/remediation"
 	"github.com/pakoanalytics/codefactory/orchestrator/internal/repository"
+	"github.com/pakoanalytics/codefactory/orchestrator/internal/scanner"
+	"github.com/pakoanalytics/codefactory/orchestrator/internal/service"
 )
 
 type fake struct {
@@ -45,6 +49,51 @@ type stubStore struct {
 	groups       []*domain.FindingGroup
 	finding      *domain.Finding
 	proposals    map[int64]*domain.RemediationProposal
+	validations  []*domain.ProposalValidation
+}
+
+func (s *stubStore) UpdateRemediationProposalStatus(_ context.Context, id int64, status string, msg *string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.proposals[id].Status, s.proposals[id].ErrorMessage = status, msg
+	return nil
+}
+
+func (s *stubStore) SetRemediationProposalPullRequest(_ context.Context, id int64, url string, number int, branch string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.proposals[id]
+	p.Status, p.PRURL, p.PRNumber, p.PRBranch = "pr_created", &url, &number, &branch
+	return nil
+}
+
+func (s *stubStore) CreateProposalValidation(_ context.Context, v *domain.ProposalValidation) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := *v
+	cp.ID = int64(len(s.validations) + 1)
+	s.validations = append(s.validations, &cp)
+	return cp.ID, nil
+}
+
+func (s *stubStore) UpdateProposalValidation(_ context.Context, v *domain.ProposalValidation) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := *v
+	s.validations[v.ID-1] = &cp
+	return nil
+}
+
+func (s *stubStore) ListProposalValidations(_ context.Context, id int64) ([]*domain.ProposalValidation, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []*domain.ProposalValidation
+	for i := len(s.validations) - 1; i >= 0; i-- {
+		if s.validations[i].ProposalID == id {
+			out = append(out, s.validations[i])
+		}
+	}
+	return out, nil
 }
 
 func (s *stubStore) GetFinding(context.Context, int64) (*domain.Finding, error) {
@@ -496,11 +545,184 @@ func remediationFixture(t *testing.T, authorized bool, provider remediation.Prov
 	}
 	line, end := 2, 2
 	store := &stubStore{
-		repo:    &domain.Repository{ID: 1, URL: root, Authorized: authorized},
-		finding: &domain.Finding{ID: 9, RepositoryID: 1, ScanExecutionID: 4, Scanner: "gitleaks", Category: "secret", Severity: "critical", RuleName: "stripe", FilePath: "config.py", StartLine: &line, EndLine: &end, Status: "open"},
+		repo:    &domain.Repository{ID: 1, URL: root, Authorized: authorized, DefaultBranch: "main"},
+		finding: &domain.Finding{ID: 9, RepositoryID: 1, ScanExecutionID: 4, Scanner: "gitleaks", Category: "secret", Severity: "critical", RuleName: "stripe", ExternalID: "gitleaks_stripe_config.py_2", FilePath: "config.py", StartLine: &line, EndLine: &end, Status: "open"},
 	}
-	ws := func(context.Context, *domain.Repository) (string, func(), error) { return root, func() {}, nil }
-	return store, handlerWithOptions(store, Options{Provider: provider, Workspace: ws})
+	// Every workspace is a disposable copy, like a real clone.
+	ws := func(context.Context, *domain.Repository) (string, func(), error) {
+		dir := t.TempDir()
+		if err := exec.Command("cp", "-r", root+"/.", dir).Run(); err != nil {
+			return "", nil, err
+		}
+		return dir, func() {}, nil
+	}
+	return store, handlerWithOptions(store, Options{Provider: provider, Workspace: ws, Validation: fakeValidationDeps(t, "passed")})
+}
+
+type fakeGitHub struct {
+	mu      sync.Mutex
+	created []remediation.PullRequestInput
+	open    *remediation.PullRequest
+}
+
+func (g *fakeGitHub) FindOpenPullRequest(context.Context, string, string, string, string) (*remediation.PullRequest, error) {
+	return g.open, nil
+}
+
+func (g *fakeGitHub) CreatePullRequest(_ context.Context, token string, in remediation.PullRequestInput) (*remediation.PullRequest, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if strings.Contains(in.Body, token) || strings.Contains(in.Title, token) {
+		return nil, errors.New("token leaked into PR content")
+	}
+	g.created = append(g.created, in)
+	return &remediation.PullRequest{Number: 42, URL: "https://github.com/acme/app/pull/42"}, nil
+}
+
+var pushed []string
+
+// fakeScan reports a secret finding for any line containing a known token.
+func fakeScan(_ context.Context, _ string, root string) ([]scanner.Finding, error) {
+	raw, err := os.ReadFile(root + "/config.py")
+	if err != nil {
+		return nil, err
+	}
+	var out []scanner.Finding
+	for i, l := range strings.Split(string(raw), "\n") {
+		switch {
+		case strings.Contains(l, "sk_live"):
+			out = append(out, scanner.Finding{ExternalID: "gitleaks_stripe_config.py_" + strconv.Itoa(i+1), Category: "secret", RuleID: "stripe", RuleName: "stripe", FilePath: "config.py", StartLine: i + 1, Severity: "critical"})
+		case strings.Contains(l, "AKIA"):
+			out = append(out, scanner.Finding{ExternalID: "gitleaks_aws_config.py_" + strconv.Itoa(i+1), Category: "secret", RuleID: "aws", RuleName: "aws", FilePath: "config.py", StartLine: i + 1, Severity: "critical"})
+		}
+	}
+	return out, nil
+}
+
+func fakeValidationDeps(t *testing.T, testsStatus string) *service.ValidationDeps {
+	t.Helper()
+	gh := &fakeGitHub{}
+	return &service.ValidationDeps{
+		Scan: fakeScan,
+		Tests: func(context.Context, string) remediation.TestResult {
+			return remediation.TestResult{Status: testsStatus, Output: "ok"}
+		},
+		GitHub: gh,
+		Publish: func(_ context.Context, repo *domain.Repository, token, root, branch, _ string, files []string) error {
+			if branch == repo.DefaultBranch || branch == "main" || branch == "master" {
+				return errors.New("pushed to default branch")
+			}
+			if raw, _ := os.ReadFile(root + "/config.py"); strings.Contains(string(raw), "sk_live") {
+				return errors.New("published tree still contains the secret")
+			}
+			pushed = append(pushed, branch)
+			return nil
+		},
+		Token: func(*domain.Repository) (string, error) { return "ghp_push_token", nil },
+	}
+}
+
+func approveFixture(t *testing.T, h http.Handler) {
+	t.Helper()
+	rec, body := doBody(t, h, http.MethodPost, "/api/v1/findings/9/remediation-proposals", `{}`)
+	if rec.Code != http.StatusCreated || body["data"].(map[string]any)["status"] != "proposed" {
+		t.Fatalf("generate: %d %v", rec.Code, body)
+	}
+	if rec, _ = doBody(t, h, http.MethodPost, "/api/v1/remediation-proposals/1/approve", `{}`); rec.Code != http.StatusOK {
+		t.Fatalf("approve: %d", rec.Code)
+	}
+}
+
+func TestValidateProposalPassesAndCreatesPullRequest(t *testing.T) {
+	store, h := remediationFixture(t, true, remediation.Mock{})
+	approveFixture(t, h)
+
+	// A PR before validation is refused.
+	if rec, _ := doBody(t, h, http.MethodPost, "/api/v1/remediation-proposals/1/pull-request", `{"authorized":true}`); rec.Code != http.StatusConflict {
+		t.Fatalf("PR without validation should be 409, got %d", rec.Code)
+	}
+
+	rec, body := doBody(t, h, http.MethodPost, "/api/v1/remediation-proposals/1/validate", `{"decided_by":"alice"}`)
+	v := body["data"].(map[string]any)
+	if rec.Code != http.StatusOK || v["status"] != "passed" || v["patch_applied"] != true || v["target_resolved"] != true || v["new_findings_count"] != float64(0) || v["tests_status"] != "passed" {
+		t.Fatalf("validation: %d %v", rec.Code, v)
+	}
+	if store.proposals[1].Status != "validated" || store.proposals[1].SourceCommit == "" {
+		t.Fatalf("proposal should be validated with a recorded source revision: %+v", store.proposals[1])
+	}
+	// Original repository untouched by validation.
+	raw, _ := os.ReadFile(store.repo.URL + "/config.py")
+	if !strings.Contains(string(raw), "sk_live_abc123") {
+		t.Fatal("validation modified the source repository")
+	}
+
+	// Explicit authorization is mandatory.
+	if rec, _ = doBody(t, h, http.MethodPost, "/api/v1/remediation-proposals/1/pull-request", `{}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("PR without explicit authorization should be 403, got %d", rec.Code)
+	}
+	store.repo.URL = "https://github.com/acme/app" // provider identity for the PR; workspace is still the fixture copy
+	rec, body = doBody(t, h, http.MethodPost, "/api/v1/remediation-proposals/1/pull-request", `{"authorized":true,"decided_by":"alice"}`)
+	d := body["data"].(map[string]any)
+	if rec.Code != http.StatusCreated || d["status"] != "pr_created" || d["pr_url"] != "https://github.com/acme/app/pull/42" || d["pr_branch"] != "codefactory/fix-9-1" {
+		t.Fatalf("PR creation: %d %v", rec.Code, d)
+	}
+	// Duplicate prevention: second request is idempotent, no new PR.
+	rec, body = doBody(t, h, http.MethodPost, "/api/v1/remediation-proposals/1/pull-request", `{"authorized":true}`)
+	if rec.Code != http.StatusCreated || body["data"].(map[string]any)["pr_number"] != float64(42) || len(pushed) != 1 {
+		t.Fatalf("duplicate PR created: %d %v pushes=%v", rec.Code, body, pushed)
+	}
+	types := strings.Join(store.auditTypes(), ",")
+	if !strings.Contains(types, "remediation_validated") || !strings.Contains(types, "remediation_pr_created") {
+		t.Fatalf("missing audit events: %s", types)
+	}
+}
+
+func TestValidateProposalRejectsStaleAndRegressions(t *testing.T) {
+	store, h := remediationFixture(t, true, remediation.Mock{})
+	approveFixture(t, h)
+	// Repository moved on since generation -> stale.
+	_ = os.WriteFile(store.repo.URL+"/config.py", []byte("DEBUG = False\nSTRIPE_KEY = \"sk_live_abc123\"\n"), 0o644)
+	rec, body := doBody(t, h, http.MethodPost, "/api/v1/remediation-proposals/1/validate", `{}`)
+	if rec.Code != http.StatusOK || body["data"].(map[string]any)["status"] != "stale" || store.proposals[1].Status != "validation_failed" {
+		t.Fatalf("expected stale validation, got %d %v", rec.Code, body)
+	}
+
+	// Failing isolated tests block validation.
+	store2, h2 := remediationFixture(t, true, remediation.Mock{})
+	deps := fakeValidationDeps(t, "failed")
+	h2 = handlerWithOptions(store2, Options{Provider: remediation.Mock{}, Validation: deps, Workspace: func(context.Context, *domain.Repository) (string, func(), error) {
+		dir := t.TempDir()
+		_ = exec.Command("cp", "-r", store2.repo.URL+"/.", dir).Run()
+		return dir, func() {}, nil
+	}})
+	approveFixture(t, h2)
+	rec, body = doBody(t, h2, http.MethodPost, "/api/v1/remediation-proposals/1/validate", `{}`)
+	v := body["data"].(map[string]any)
+	if v["status"] != "failed" || v["target_resolved"] != true || !strings.Contains(v["error_message"].(string), "tests failed") {
+		t.Fatalf("expected test failure to fail validation: %v", v)
+	}
+	if rec, _ = doBody(t, h2, http.MethodPost, "/api/v1/remediation-proposals/1/pull-request", `{"authorized":true}`); rec.Code != http.StatusConflict {
+		t.Fatalf("failed validation must block PRs, got %d", rec.Code)
+	}
+}
+
+type regressingProvider struct{}
+
+func (regressingProvider) Name() string  { return "regress" }
+func (regressingProvider) Model() string { return "x" }
+func (regressingProvider) Propose(_ context.Context, req remediation.Request) (*remediation.Response, error) {
+	c := strings.Replace(req.Files[0].Content, `STRIPE_KEY = "<REDACTED_SECRET>"`, `STRIPE_KEY = os.environ["STRIPE_KEY"]`+"\nAWS_KEY = \"AKIAIOSFODNN7EXAMPLE\"", 1)
+	return &remediation.Response{Title: "swap", Files: []remediation.File{{Path: "config.py", Content: c}}}, nil
+}
+
+func TestValidateProposalDetectsNewFindings(t *testing.T) {
+	_, h := remediationFixture(t, true, regressingProvider{})
+	approveFixture(t, h)
+	_, body := doBody(t, h, http.MethodPost, "/api/v1/remediation-proposals/1/validate", `{}`)
+	v := body["data"].(map[string]any)
+	if v["status"] != "failed" || v["target_resolved"] != true || v["new_findings_count"] != float64(1) {
+		t.Fatalf("expected new finding to fail validation: %v", v)
+	}
 }
 
 func TestGenerateProposalRequiresAuthorization(t *testing.T) {

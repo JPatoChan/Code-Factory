@@ -35,10 +35,11 @@ type RemediationService struct {
 	store     repository.Store
 	provider  remediation.Provider
 	workspace Workspace
+	deps      ValidationDeps
 }
 
-func NewRemediationService(log *slog.Logger, store repository.Store, provider remediation.Provider, ws Workspace) *RemediationService {
-	return &RemediationService{log: log, store: store, provider: provider, workspace: ws}
+func NewRemediationService(log *slog.Logger, store repository.Store, provider remediation.Provider, ws Workspace, deps ValidationDeps) *RemediationService {
+	return &RemediationService{log: log, store: store, provider: provider, workspace: ws, deps: deps}
 }
 
 // Generate produces a proposal for a finding. Provider failures and
@@ -113,6 +114,7 @@ func (rs *RemediationService) build(ctx context.Context, repo *domain.Repository
 	if err != nil {
 		return "unsupported", fmt.Errorf("finding path is not a safe repository file")
 	}
+	p.SourceCommit = remediation.Revision(ctx, root, []string{rel})
 	content, err := readBounded(filepath.Join(root, filepath.FromSlash(rel)))
 	if err != nil {
 		return "unsupported", fmt.Errorf("affected file is not available in the repository")

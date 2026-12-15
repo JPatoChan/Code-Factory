@@ -28,6 +28,9 @@ type Config struct {
 	RemediationLLMURL   string // OpenAI-compatible base URL
 	RemediationLLMKey   string // never logged or exposed
 	RemediationLLMModel string
+
+	ValidationTestTimeout time.Duration // isolated test run limit
+	GitHubAPIURL          string
 }
 
 // Load reads configuration from the process environment.
@@ -47,6 +50,12 @@ func load(get func(string) string) (Config, error) {
 		RemediationLLMURL:   get("REMEDIATION_LLM_URL"),
 		RemediationLLMKey:   get("REMEDIATION_LLM_API_KEY"),
 		RemediationLLMModel: or(get("REMEDIATION_LLM_MODEL"), "gpt-4o-mini"),
+		GitHubAPIURL:        or(get("GITHUB_API_URL"), "https://api.github.com"),
+	}
+	if d, err := time.ParseDuration(or(get("VALIDATION_TEST_TIMEOUT"), "10m")); err == nil && d > 0 {
+		c.ValidationTestTimeout = d
+	} else {
+		c.ValidationTestTimeout = 10 * time.Minute
 	}
 	if err := c.LogLevel.UnmarshalText([]byte(or(strings.ToUpper(get("LOG_LEVEL")), "INFO"))); err != nil {
 		return c, fmt.Errorf("invalid LOG_LEVEL: %w", err)

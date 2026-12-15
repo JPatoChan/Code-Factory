@@ -1,8 +1,8 @@
 // Package crypto encrypts repository credentials at rest with AES-256-GCM.
 //
 // Stored values are self-describing: encrypted values carry the "enc:v1:"
-// prefix; anything else is treated as legacy plaintext so pre-existing
-// credentials remain usable and can be re-encrypted by a startup migration.
+// prefix. Anything else is legacy plaintext, which is never used as a
+// credential; it must be re-encrypted by the startup migration first.
 package crypto
 
 import (
@@ -22,6 +22,7 @@ const prefix = "enc:v1:"
 var (
 	ErrNoKey      = errors.New("credential encryption key not configured")
 	ErrCiphertext = errors.New("invalid credential ciphertext")
+	ErrPlaintext  = errors.New("credential is stored in plaintext and must be migrated before use")
 )
 
 // Cipher encrypts and decrypts credential strings. A nil *Cipher is valid and
@@ -74,11 +75,11 @@ func (c *Cipher) Encrypt(plaintext string) (string, error) {
 	return prefix + base64.StdEncoding.EncodeToString(sealed), nil
 }
 
-// Decrypt returns the plaintext for a stored value. Legacy plaintext values
-// are returned unchanged so credentials are never silently lost.
+// Decrypt returns the plaintext for a stored value. Unencrypted values are
+// rejected: there is no plaintext fallback.
 func (c *Cipher) Decrypt(stored string) (string, error) {
 	if !IsEncrypted(stored) {
-		return stored, nil
+		return "", ErrPlaintext
 	}
 	if c == nil {
 		return "", ErrNoKey

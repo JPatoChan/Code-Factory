@@ -724,11 +724,11 @@ func (ps *PostgresStore) ListFindingGroups(ctx context.Context, repositoryID int
 	return groups, rows.Err()
 }
 
-const proposalColumns = `id, created_at, updated_at, repository_id, finding_id, scan_execution_id, provider, model, status, title, explanation, diff, affected_files, redacted, error_message, requested_by, decided_by, decided_at, decision_reason`
+const proposalColumns = `id, created_at, updated_at, repository_id, finding_id, scan_execution_id, provider, model, status, title, explanation, diff, affected_files, redacted, error_message, requested_by, decided_by, decided_at, decision_reason, source_commit, pr_url, pr_number, pr_branch`
 
 func scanProposal(row pgx.Row) (*domain.RemediationProposal, error) {
 	p := &domain.RemediationProposal{}
-	err := row.Scan(&p.ID, &p.CreatedAt, &p.UpdatedAt, &p.RepositoryID, &p.FindingID, &p.ScanExecutionID, &p.Provider, &p.Model, &p.Status, &p.Title, &p.Explanation, &p.Diff, &p.AffectedFiles, &p.Redacted, &p.ErrorMessage, &p.RequestedBy, &p.DecidedBy, &p.DecidedAt, &p.DecisionReason)
+	err := row.Scan(&p.ID, &p.CreatedAt, &p.UpdatedAt, &p.RepositoryID, &p.FindingID, &p.ScanExecutionID, &p.Provider, &p.Model, &p.Status, &p.Title, &p.Explanation, &p.Diff, &p.AffectedFiles, &p.Redacted, &p.ErrorMessage, &p.RequestedBy, &p.DecidedBy, &p.DecidedAt, &p.DecisionReason, &p.SourceCommit, &p.PRURL, &p.PRNumber, &p.PRBranch)
 	if err != nil {
 		return nil, err
 	}
@@ -742,10 +742,10 @@ func scanProposal(row pgx.Row) (*domain.RemediationProposal, error) {
 func (ps *PostgresStore) CreateRemediationProposal(ctx context.Context, p *domain.RemediationProposal) (int64, error) {
 	var id int64
 	err := ps.db.QueryRow(ctx, `
-		INSERT INTO remediation_proposals (repository_id, finding_id, scan_execution_id, provider, model, status, title, explanation, diff, affected_files, redacted, error_message, requested_by)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+		INSERT INTO remediation_proposals (repository_id, finding_id, scan_execution_id, provider, model, status, title, explanation, diff, affected_files, redacted, error_message, requested_by, source_commit)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
 		RETURNING id
-	`, p.RepositoryID, p.FindingID, p.ScanExecutionID, p.Provider, p.Model, p.Status, p.Title, p.Explanation, p.Diff, p.AffectedFiles, p.Redacted, p.ErrorMessage, p.RequestedBy).Scan(&id)
+	`, p.RepositoryID, p.FindingID, p.ScanExecutionID, p.Provider, p.Model, p.Status, p.Title, p.Explanation, p.Diff, p.AffectedFiles, p.Redacted, p.ErrorMessage, p.RequestedBy, p.SourceCommit).Scan(&id)
 	return id, err
 }
 
@@ -799,4 +799,76 @@ func (ps *PostgresStore) UpdateRemediationProposalDecision(ctx context.Context, 
 		WHERE id = $4
 	`, status, decidedBy, reason, id)
 	return err
+}
+
+// UpdateRemediationProposalStatus sets a lifecycle status outside of human
+// decisions (validating, validated, validation_failed, pr_created).
+func (ps *PostgresStore) UpdateRemediationProposalStatus(ctx context.Context, id int64, status string, errorMsg *string) error {
+	_, err := ps.db.Exec(ctx, `UPDATE remediation_proposals SET status = $1, error_message = $2, updated_at = NOW() WHERE id = $3`, status, errorMsg, id)
+	return err
+}
+
+// SetRemediationProposalPullRequest records the created pull request.
+func (ps *PostgresStore) SetRemediationProposalPullRequest(ctx context.Context, id int64, url string, number int, branch string) error {
+	_, err := ps.db.Exec(ctx, `
+		UPDATE remediation_proposals SET pr_url = $1, pr_number = $2, pr_branch = $3, status = 'pr_created', updated_at = NOW() WHERE id = $4
+	`, url, number, branch, id)
+	return err
+}
+
+const validationColumns = `id, created_at, updated_at, proposal_id, repository_id, status, source_commit, observed_commit, patch_applied, target_resolved, new_findings_count, new_findings, scanner, tests_status, tests_output, error_message, requested_by, started_at, completed_at`
+
+func scanValidation(row pgx.Row) (*domain.ProposalValidation, error) {
+	v := &domain.ProposalValidation{}
+	err := row.Scan(&v.ID, &v.CreatedAt, &v.UpdatedAt, &v.ProposalID, &v.RepositoryID, &v.Status, &v.SourceCommit, &v.ObservedCommit, &v.PatchApplied, &v.TargetResolved, &v.NewFindingsCount, &v.NewFindings, &v.Scanner, &v.TestsStatus, &v.TestsOutput, &v.ErrorMessage, &v.RequestedBy, &v.StartedAt, &v.CompletedAt)
+	if err != nil {
+		return nil, err
+	}
+	if v.NewFindings == nil {
+		v.NewFindings = []string{}
+	}
+	return v, nil
+}
+
+// CreateProposalValidation persists a new validation run.
+func (ps *PostgresStore) CreateProposalValidation(ctx context.Context, v *domain.ProposalValidation) (int64, error) {
+	var id int64
+	err := ps.db.QueryRow(ctx, `
+		INSERT INTO proposal_validations (proposal_id, repository_id, status, source_commit, scanner, requested_by, started_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		RETURNING id
+	`, v.ProposalID, v.RepositoryID, v.Status, v.SourceCommit, v.Scanner, v.RequestedBy, v.StartedAt).Scan(&id)
+	return id, err
+}
+
+// UpdateProposalValidation stores the outcome of a validation run.
+func (ps *PostgresStore) UpdateProposalValidation(ctx context.Context, v *domain.ProposalValidation) error {
+	if v.NewFindings == nil {
+		v.NewFindings = []string{}
+	}
+	_, err := ps.db.Exec(ctx, `
+		UPDATE proposal_validations
+		SET status = $1, observed_commit = $2, patch_applied = $3, target_resolved = $4, new_findings_count = $5, new_findings = $6,
+		    tests_status = $7, tests_output = $8, error_message = $9, completed_at = $10, updated_at = NOW()
+		WHERE id = $11
+	`, v.Status, v.ObservedCommit, v.PatchApplied, v.TargetResolved, v.NewFindingsCount, v.NewFindings, v.TestsStatus, v.TestsOutput, v.ErrorMessage, v.CompletedAt, v.ID)
+	return err
+}
+
+// ListProposalValidations returns validation runs for a proposal, newest first.
+func (ps *PostgresStore) ListProposalValidations(ctx context.Context, proposalID int64) ([]*domain.ProposalValidation, error) {
+	rows, err := ps.db.Query(ctx, `SELECT `+validationColumns+` FROM proposal_validations WHERE proposal_id = $1 ORDER BY created_at DESC, id DESC`, proposalID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list proposal validations: %w", err)
+	}
+	defer rows.Close()
+	out := []*domain.ProposalValidation{}
+	for rows.Next() {
+		v, err := scanValidation(rows)
+		if err != nil {
+			return nil, fmt.Errorf("failed to scan proposal validation: %w", err)
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
 }

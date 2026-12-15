@@ -49,6 +49,13 @@ type Store interface {
 	GetRemediationProposal(ctx context.Context, id int64) (*domain.RemediationProposal, error)
 	ListRemediationProposals(ctx context.Context, filters map[string]interface{}) ([]*domain.RemediationProposal, error)
 	UpdateRemediationProposalDecision(ctx context.Context, id int64, status, decidedBy string, reason *string) error
+	UpdateRemediationProposalStatus(ctx context.Context, id int64, status string, errorMsg *string) error
+	SetRemediationProposalPullRequest(ctx context.Context, id int64, url string, number int, branch string) error
+
+	// Proposal Validations
+	CreateProposalValidation(ctx context.Context, v *domain.ProposalValidation) (int64, error)
+	UpdateProposalValidation(ctx context.Context, v *domain.ProposalValidation) error
+	ListProposalValidations(ctx context.Context, proposalID int64) ([]*domain.ProposalValidation, error)
 
 	// Remediation Jobs
 	CreateRemediationJob(ctx context.Context, rj *domain.RemediationJob) (int64, error)
